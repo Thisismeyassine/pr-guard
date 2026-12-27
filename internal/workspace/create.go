@@ -72,8 +72,9 @@ type record struct {
 	Refreshed string `json:"refreshed,omitzero"`
 	// The pull request and its head that the last publish with the outcome ok
 	// proved. Both are set or both are not.
-	PullRequest int64  `json:"pull_request,omitzero"`
-	Head        string `json:"head,omitzero"`
+	PullRequest int64    `json:"pull_request,omitzero"`
+	Head        string   `json:"head,omitzero"`
+	Removal     *removal `json:"removal,omitzero"` // Unresolved is set with it.
 }
 
 // Pending is the record of a publication. It is stored before the first effect,
