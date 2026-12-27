@@ -24,6 +24,10 @@ var (
 	// ErrInUse also stands for a check that could not tell.
 	ErrInUse = errors.New("a program uses the files of the workspace")
 
+	// ErrMerging is the ErrPending of a refresh that was interrupted. Only a
+	// refresh ends it.
+	ErrMerging = fmt.Errorf("%w: a refresh was interrupted", ErrPending)
+
 	errRetire = errors.New("cannot check the workspace")
 )
 
@@ -85,8 +89,10 @@ func Retire(ctx context.Context, git *gitcmd.Runner, setup Setup, label, handle,
 	defer t.lock.Close()
 	removing := t.entry.Removal
 	switch {
-	// No request ends an unfinished preparation. A refresh ends its merge.
-	case t.entry.Unresolved && t.entry.Publication == nil && removing == nil, t.entry.Merge != nil:
+	case t.entry.Merge != nil:
+		return none, ErrMerging
+	// No request ends an unfinished preparation.
+	case t.entry.Unresolved && t.entry.Publication == nil && removing == nil:
 		return none, ErrPending
 	case discard != "":
 		return none, ErrNoDiscard
@@ -410,7 +416,8 @@ func (j *retiring) look(ctx context.Context, tip, name, admin string) ([]contrac
 	if len(paths) > 0 {
 		return nil, blocked("the workspace has uncommitted changes", paths)
 	}
-	kept, err := j.commits(ctx, repo, tip, state.Head)
+	// A reset and an expired reflog leave only the record to name these.
+	kept, err := j.commits(ctx, repo, tip, state.Head, j.entry.commits())
 	if err != nil {
 		var local LocalError
 		if errors.As(err, &local) {
@@ -439,9 +446,11 @@ func blocked(what string, paths []string) LocalError {
 }
 
 // commits looks at HEAD and at each commit that only this worktree can name, in
-// its reflog or in a ref of its own. Each must be in the target branch, on the
-// remote branch of the workspace or in a ref of the clone.
-func (j *retiring) commits(ctx context.Context, repo gitcmd.Repo, tip, head string) ([]contract.Kept, error) {
+// a reflog or a ref of its own, and at each of recorded that Git still has.
+// FETCH_HEAD does not count: what it names was made elsewhere.
+// Each must be in the target branch, on the remote branch of the workspace or in
+// a ref of the clone.
+func (j *retiring) commits(ctx context.Context, repo gitcmd.Repo, tip, head string, recorded []string) ([]contract.Kept, error) {
 	run := func(repo gitcmd.Repo, args ...string) ([]string, error) {
 		out, err := j.git.Run(ctx, gitcmd.Command{Repo: repo, Args: args})
 		// A ref name can hold a Unicode space.
@@ -449,7 +458,12 @@ func (j *retiring) commits(ctx context.Context, repo gitcmd.Repo, tip, head stri
 	}
 	clone := gitcmd.Repo{Dir: j.clone}
 	contains := func(old, new string) (bool, error) { return IsAncestor(ctx, j.git, j.clone, old, new) }
-	logged, err := run(repo, "rev-list", "--walk-reflogs", "HEAD")
+	names, err := run(repo, "for-each-ref", "--format=%(refname)", "refs/worktree", "refs/bisect", "refs/rewritten")
+	if err != nil {
+		return nil, err
+	}
+	// A ref without a reflog adds nothing here.
+	logged, err := run(repo, append([]string{"rev-list", "--walk-reflogs", "HEAD"}, names...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -457,9 +471,31 @@ func (j *retiring) commits(ctx context.Context, repo gitcmd.Repo, tip, head stri
 	if err != nil {
 		return nil, err
 	}
+	for _, name := range []string{"ORIG_HEAD", "BISECT_HEAD"} {
+		commit, err := run(repo, "rev-parse", "--verify", "--quiet", name+"^{commit}")
+		switch err.(type) {
+		case nil:
+			own = append(own, commit...)
+		case *gitcmd.ExitError: // It does not exist, or Git has lost the commit.
+		default:
+			return nil, err
+		}
+	}
 	remote, err := j.fetchBranch(ctx)
 	if err != nil {
 		return nil, err
+	}
+	for _, commit := range recorded {
+		if commit == "" {
+			continue
+		}
+		switch _, err := run(clone, "cat-file", "-e", commit+"^{commit}"); err.(type) {
+		case nil:
+			own = append(own, commit)
+		case *gitcmd.ExitError: // Git has lost it.
+		default:
+			return nil, err
+		}
 	}
 	kept := []contract.Kept{}
 	keep := func(name string) {
@@ -520,7 +556,7 @@ func (j *retiring) commits(ctx context.Context, repo gitcmd.Repo, tip, head stri
 		if !onRemote && len(refs) == 0 {
 			where := "this workspace"
 			if commit != head {
-				where += ", in its reflog or in a ref of its own"
+				where += ", in its reflog, in its record or in a ref of its own"
 			}
 			return nil, LocalError(fmt.Sprintf("the commit %s exists only in %s, to keep it run git branch NAME %[1]s", commit, where))
 		}

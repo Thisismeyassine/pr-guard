@@ -53,6 +53,16 @@ func load(records *store.Dir, handle string) (record, error) {
 	return entry, nil
 }
 
+// commits returns each commit that the record can be the last to name, or empty
+// strings. Base is of the target branch, and Merge stops a removal.
+func (r record) commits() []string {
+	all := []string{r.Unpushed, r.Refreshed, r.Head}
+	for p := r.Publication; p != nil; p = p.Previous {
+		all = append(all, p.Commit) // Parent is below it.
+	}
+	return all
+}
+
 // unresolved reports whether an earlier write has no confirmed end.
 func (r record) unresolved() bool { return r.Unresolved || r.Merge != nil || r.Unpushed != "" }
 
@@ -69,6 +79,17 @@ func owned(records *store.Dir, principal, handle string) (record, error) {
 		return record{}, unavailable(err)
 	}
 	return entry, nil
+}
+
+// Repository returns the alias of the repository of a workspace of the principal.
+func Repository(stateDir, principal, handle string) (string, error) {
+	records, err := store.Open(stateDir, recordKind)
+	if err != nil {
+		return "", unavailable(err)
+	}
+	defer records.Close()
+	entry, err := owned(records, principal, handle)
+	return entry.Repository, err
 }
 
 // unavailableRecord names the record, so that the operator can find it.

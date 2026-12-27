@@ -30,6 +30,7 @@ const writeMarker = "synthetic-write-token"
 type fakePull struct {
 	title, body, branch, head string
 	closed, merged, fork      bool
+	base                      string // "" is main
 }
 
 // publishing is a workspace with one new file, on a server that is Git and a
@@ -169,7 +170,10 @@ func (f *publishing) entry(i int) map[string]any {
 	if p.closed {
 		state = "closed"
 	}
-	ref, from := p.branch, repo
+	ref, from, base := p.branch, repo, p.base
+	if base == "" {
+		base = "main"
+	}
 	if head == "" { // As Forgejo answers for a deleted branch.
 		head, ref = p.head, "refs/pull/"+strconv.Itoa(i+1)+"/head"
 	}
@@ -178,7 +182,7 @@ func (f *publishing) entry(i int) map[string]any {
 	}
 	return map[string]any{"number": i + 1, "state": state, "merged": p.merged, "draft": false, "title": p.title, "body": p.body,
 		"head": map[string]any{"label": p.branch, "ref": ref, "sha": head, "repo": from},
-		"base": map[string]any{"ref": "main", "repo": repo}}
+		"base": map[string]any{"ref": base, "repo": repo}}
 }
 
 func (f *publishing) api(w http.ResponseWriter, r *http.Request) {
