@@ -716,7 +716,7 @@ write to it.
 ### Waiting
 
 `wait_event` reads the forge until it has [an event](contract.md#waiting-for-events)
-or the time is over. pr-guard keeps no watch and writes no file: each wait is one
+or the time is over. pr-guard keeps no watch and no file for it: each wait is one
 backend process, and the cursor is all that the next one needs.
 
 - With [`"until":"settled"`](contract.md#waiting-until-settled), the event is `settled`
@@ -881,7 +881,9 @@ commit statuses. For GitHub, also read [its rules](#results-on-github).
   `pull_request_target` but not by a closing, and can have results of this head, for
   example after a reopen. It also counts if a list does not go back to the run of the
   closing. Every other skipped result counts as the newest one, also if the runs cannot
-  be read. So do the skipped results of a merge: its runs do not name the pull request.
+  be read. But `next_step` is then absent for a required check, unless it is `refresh` or
+  `fix_checks`. The skipped results of a merge count too: its runs do not name the pull
+  request.
 - A commit status names neither the pull request nor its base. A result of the same
   commit can come from another pull request.
 - Anyone who may write statuses can set a required name, also to `success`.
