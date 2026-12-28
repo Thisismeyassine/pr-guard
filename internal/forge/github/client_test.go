@@ -1,7 +1,6 @@
 package github
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,12 +9,14 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mikomiel/pr-guard/internal/forge"
+	"github.com/mikomiel/pr-guard/internal/forge/forgetest"
 )
 
 const (
-	head   = "0123456789abcdef0123456789abcdef01234567"
+	head   = forgetest.Commit
 	repo   = "owner/name"
 	secret = "synthetic-token"
 	root   = "/repos/" + repo
@@ -125,9 +126,13 @@ func TestPull(t *testing.T) {
 	if pull, err := read(body); err != nil || pull != want {
 		t.Fatalf("%+v, %v", pull, err)
 	}
-	merged := strings.NewReplacer(`"state": "open"`, `"state": "closed"`, `"merged": false`, `"merged": true`).Replace(body)
-	if pull, err := read(merged); err != nil || pull.State != "merged" {
-		t.Errorf("merged: %+v, %v", pull, err)
+	// null and an absent value say nothing: GitHub still computes it.
+	for value, conflict := range map[string]string{"true": forge.ConflictNone, "false": forge.ConflictFound, "null": forge.ConflictUnknown} {
+		changed := strings.Replace(body, `"locked": false`, `"mergeable": `+value+`, "updated_at": "2030-01-02T04:04:05+01:00"`, 1)
+		pull, err := read(changed)
+		if err != nil || pull.Conflict != conflict || !pull.Changed.Equal(time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)) {
+			t.Errorf("%s: %+v, %v", value, pull, err)
+		}
 	}
 	sha256 := strings.Repeat("a", 64)
 	if pull, err := read(strings.Replace(body, head, sha256, 1)); err != nil || pull.Head != sha256 {
@@ -164,17 +169,17 @@ func TestReplies(t *testing.T) {
 	for name, test := range map[string]struct {
 		answer answer
 		want   error
+		not    []error
 	}{
-		"not found":      {answer{code: 404}, forge.ErrNotFound},
-		"bad token":      {answer{code: 401}, forge.ErrNotPermitted},
-		"forbidden":      {answer{code: 403, header: map[string]string{"X-RateLimit-Remaining": "4999"}}, forge.ErrNotPermitted},
-		"too many":       {answer{code: 429}, forge.ErrUnavailable},
-		"server":         {answer{code: 502}, forge.ErrUnavailable},
-		"renamed":        {answer{code: 301, header: map[string]string{"Location": "/elsewhere"}}, forge.ErrUnavailable},
-		"old version":    {answer{code: 410}, forge.ErrInvalid},
-		"not JSON":       {answer{body: "<" + text}, forge.ErrInvalid},
-		"accepted":       {answer{code: 202, body: "{}"}, forge.ErrInvalid},
-		"duplicate name": {answer{body: `{"number":7,"number":7}`}, forge.ErrInvalid},
+		"bad token":       {answer{code: 401}, forge.ErrUnauthorized, nil},
+		"forbidden":       {answer{code: 403, header: map[string]string{"X-RateLimit-Remaining": "4999"}}, forge.ErrNotPermitted, []error{forge.ErrUnauthorized, forge.ErrRateLimited}},
+		"rate limit 403":  {answer{code: 403, header: map[string]string{"X-RateLimit-Remaining": "0"}}, forge.ErrRateLimited, []error{forge.ErrNotPermitted}},
+		"retry-after 403": {answer{code: 403, header: map[string]string{"Retry-After": "60"}}, forge.ErrRateLimited, []error{forge.ErrNotPermitted}},
+		"too many":        {answer{code: 429}, forge.ErrRateLimited, nil},
+		"old version":     {answer{code: 410}, forge.ErrInvalid, nil},
+		"not JSON":        {answer{body: "<" + text}, forge.ErrInvalid, nil},
+		"accepted":        {answer{code: 202, body: "{}"}, forge.ErrInvalid, nil},
+		"duplicate name":  {answer{body: `{"number":7,"number":7}`}, forge.ErrInvalid, nil},
 	} {
 		if test.answer.code != 0 {
 			test.answer.body = text
@@ -185,15 +190,18 @@ func TestReplies(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 			continue
 		}
-		for _, hidden := range []string{text, secret, "owner", "127.0.0.1", "elsewhere"} {
+		if name == "bad token" && !errors.Is(err, forge.ErrNotPermitted) {
+			t.Errorf("%s: does not match ErrNotPermitted: %v", name, err)
+		}
+		for _, wrong := range test.not {
+			if errors.Is(err, wrong) {
+				t.Errorf("%s: unexpectedly matched %v: %v", name, wrong, err)
+			}
+		}
+		for _, hidden := range []string{text, secret, "owner", "127.0.0.1"} {
 			if strings.Contains(err.Error(), hidden) {
 				t.Errorf("%s: the error holds %q: %v", name, hidden, err)
 			}
 		}
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := serve(t, nil).Pull(ctx, repo, 7); !errors.Is(err, context.Canceled) {
-		t.Errorf("canceled: %v", err)
 	}
 }

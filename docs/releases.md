@@ -13,6 +13,7 @@
 | macOS, arm64 | Release archive, backend program | The program from the archive starts (release pull requests and build changes) |
 | Windows, amd64 | `go install` or your own build; no backend program | `go vet` and build only |
 | MCP client applications | Examples for Claude Code and Codex | None. Tests use the Go SDK client or send protocol messages |
+| [Built-in backend](cli.md#built-in-backend), experimental | Forgejo 17 or later: reads, workspaces, `publish`, `refresh`, `resolve`, `hold`, `release_hold`, `retire` and `cleanup`; github.com: reads. See [known limits](cli.md#built-in-backend) and [trust boundaries](design/built-in-backend-trust.md) | Fake servers (including end-to-end built-binary workflow and conformance tests), partly with recorded replies of Forgejo 17.0.5 and github.com; no automated run against a real forge. `publish` was also tried by hand on Forgejo 17.0.5 |
 
 ## Race-test results
 
@@ -22,7 +23,7 @@ CI runs `go test -race` on `./...` with Go 1.27.5 in two places:
   [CI](https://github.com/mikomiel/pr-guard/actions/workflows/ci.yml?query=branch%3Amain),
   on `ubuntu-24.04`, for every pull request, and for a push to `main` that is not
   an automatic merge;
-- job `macos` of
+- the jobs `macos`, which share the packages, of
   [Extended checks](https://github.com/mikomiel/pr-guard/actions/workflows/extended-checks.yml?query=branch%3Amain),
   on `macos-15-intel`, when Go files, modules, fuzz inputs or that workflow change.
 
@@ -30,7 +31,7 @@ An automatic merge starts no run on `main`. Its results are on its pull request.
 The release workflow runs no tests. A release commit changes no Go code, so for
 macOS use the last commit before it that changed Go code, or that commit's pull
 request if the commit has no run. The race detector does not check the programs
-that `TestConformance` and `TestBuiltWorkflow` build.
+that `TestConformance`, `TestBuiltWorkflow` and `TestBuiltInWorkflow` build.
 
 ## Verify a release
 

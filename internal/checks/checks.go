@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/mikomiel/pr-guard/internal/contract"
@@ -14,17 +15,10 @@ import (
 
 // Decide returns the current check of each name, sorted by name, and the one
 // conclusion of the required names. A required name without an entry is a
-// pending check. An entry names no run or attempt, so no check has one.
+// pending check. No check has a run, an attempt or an excerpt.
 func Decide(entries []forge.Status, required []string) ([]contract.Check, string) {
-	// The largest ID of a name is the newest, in any order of the entries.
-	newest := map[string]forge.Status{}
-	for _, entry := range entries {
-		if old, found := newest[entry.Name]; !found || entry.ID > old.ID {
-			newest[entry.Name] = entry
-		}
-	}
 	current := map[string]string{}
-	for name, entry := range newest {
+	for name, entry := range Newest(entries) {
 		current[name] = entry.Conclusion
 	}
 	for _, name := range required {
@@ -34,23 +28,41 @@ func Decide(entries []forge.Status, required []string) ([]contract.Check, string
 	}
 	list := []contract.Check{}
 	for _, name := range slices.Sorted(maps.Keys(current)) {
-		list = append(list, contract.Check{Name: shown(name), Conclusion: current[name]})
+		list = append(list, contract.Check{Name: Shown(name), Conclusion: current[name]})
 	}
 	return list, summarize(current, required)
 }
 
-// shown is a name that the contract accepts. The contract refuses the whole
-// reply for one name that is empty or holds the replacement rune.
-func shown(name string) string {
+// Newest returns the entry of each name that counts: the one with the largest
+// ID, in any order of the entries.
+func Newest(entries []forge.Status) map[string]forge.Status {
+	newest := map[string]forge.Status{}
+	for _, entry := range entries {
+		if old, found := newest[entry.Name]; !found || entry.ID > old.ID {
+			newest[entry.Name] = entry
+		}
+	}
+	return newest
+}
+
+// Shown is a name that the contract accepts. The contract refuses the whole
+// reply for one name that is empty, too long, or holds unsafe runes.
+func Shown(name string) string {
+	const maxName = 500
 	if name == "" {
 		return "?"
 	}
-	return strings.Map(func(r rune) rune {
-		if r == utf8.RuneError { // also a byte that is not UTF-8
+	clean := strings.Map(func(r rune) rune {
+		if r == utf8.RuneError || unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp,
+			unicode.Variation_Selector, unicode.Other_Default_Ignorable_Code_Point) {
 			return '?'
 		}
 		return r
 	}, name)
+	if utf8.RuneCountInString(clean) > maxName {
+		return string([]rune(clean)[:maxName])
+	}
+	return clean
 }
 
 // summarize takes the first of failure, canceled, skipped and pending that a

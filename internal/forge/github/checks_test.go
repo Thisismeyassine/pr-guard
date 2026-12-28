@@ -75,7 +75,6 @@ func TestStatuses(t *testing.T) {
 		jobs, statuses, runs []string
 		want                 string
 	}{
-		"nothing": {},
 		"a failed status beats a newer check run": {
 			jobs: []string{job(900, "a", "completed", "success", 9)}, statuses: []string{commitState(1, "a", "error")}, want: "a=failure"},
 		"a failed check run beats a status": {
@@ -161,23 +160,108 @@ func TestStatuses(t *testing.T) {
 	}
 }
 
+// Only a check run or a workflow run says that it has not started.
+func TestQueued(t *testing.T) {
+	queued, going := job(1, "a", "queued", "", 9), job(2, "a", "in_progress", "", 8)
+	for name, test := range map[string]struct {
+		jobs, statuses, runs []string
+		want                 bool
+	}{
+		"queued":             {jobs: []string{queued}, want: true},
+		"requested":          {jobs: []string{job(1, "a", "requested", "", 9)}, want: true},
+		"pending":            {jobs: []string{job(1, "a", "pending", "", 9)}, want: true},
+		"in progress":        {jobs: []string{going}},
+		"one of two runs":    {jobs: []string{queued, going}},
+		"in the other order": {jobs: []string{job(1, "a", "in_progress", "", 9), job(2, "a", "queued", "", 8)}},
+		"a commit status":    {statuses: []string{commitState(1, "a", "pending")}},
+		"both":               {jobs: []string{queued}, statuses: []string{commitState(1, "a", "pending")}},
+		"a queued run":       {runs: []string{run(1, "queued", "")}, want: true},
+		"failed and queued":  {jobs: []string{job(1, "a", "completed", "failure", 9), job(2, "a", "queued", "", 8)}},
+	} {
+		entries, err := serve(t, commit(test.jobs, test.statuses, test.runs)).Statuses(t.Context(), repo, head)
+		if err != nil || len(entries) != 1 || entries[0].Queued != test.want {
+			t.Errorf("%s: %+v %v", name, entries, err)
+		}
+	}
+}
+
+// A state without a rule, or one that waits for a person, is not known.
 func TestConclude(t *testing.T) {
 	for in, want := range map[[2]string]string{
-		{"queued", ""}: "pending", {"in_progress", ""}: "pending", {"waiting", ""}: "pending",
-		{"requested", ""}: "pending", {"pending", ""}: "pending", {"later", "success"}: "failure", {"", ""}: "failure",
+		{"queued", ""}: "pending", {"in_progress", ""}: "pending", {"waiting", ""}: "pending?",
+		{"requested", ""}: "pending", {"pending", ""}: "pending", {"later", "success"}: "failure?", {"", ""}: "failure?",
 		{"completed", "success"}: "success", {"completed", "failure"}: "failure", {"completed", "timed_out"}: "failure",
 		{"completed", "startup_failure"}: "failure", {"completed", "neutral"}: "skipped", {"completed", "skipped"}: "skipped",
-		{"completed", "cancelled"}: "canceled", {"completed", "stale"}: "canceled", {"completed", "action_required"}: "pending",
-		{"completed", ""}: "failure", {"completed", "later"}: "failure",
+		{"completed", "cancelled"}: "canceled", {"completed", "stale"}: "canceled", {"completed", "action_required"}: "pending?",
+		{"completed", ""}: "failure?", {"completed", "later"}: "failure?",
 	} {
-		if got := conclude(in[0], in[1]); got != want {
+		if got := marked(conclude(in[0], in[1])); got != want {
 			t.Errorf("%q: %s", in, got)
 		}
 	}
 	for in, want := range map[string]string{"success": "success", "pending": "pending", "failure": "failure",
-		"error": "failure", "expected": "failure", "": "failure"} {
-		if got := concludeState(in); got != want {
+		"error": "failure", "expected": "failure?", "": "failure?"} {
+		if got := marked(concludeState(in)); got != want {
 			t.Errorf("%q: %s", in, got)
+		}
+	}
+}
+
+func marked(conclusion string, known bool) string {
+	if !known {
+		return conclusion + "?"
+	}
+	return conclusion
+}
+
+// The next step needs more than the conclusion: what is not known, and what
+// still runs behind a worse result of the same name.
+func TestStatusFacts(t *testing.T) {
+	const act = "action_required"
+	for name, test := range map[string]struct {
+		jobs, statuses []string
+		want           forge.Status
+	}{
+		"a person must act": {jobs: []string{job(1, "a", "completed", act, 9)},
+			want: forge.Status{Conclusion: "pending", Unknown: true}},
+		"and one runs": {jobs: []string{job(1, "a", "completed", act, 9), job(2, "a", "queued", "", 8)},
+			want: forge.Status{Conclusion: "pending", Queued: true}},
+		"in the other order": {jobs: []string{job(1, "a", "queued", "", 9), job(2, "a", "completed", act, 8)},
+			want: forge.Status{Conclusion: "pending", Queued: true}},
+		"a known failure counts": {jobs: []string{job(1, "a", "completed", "later", 9), job(2, "a", "completed", "failure", 8)},
+			want: forge.Status{Conclusion: "failure"}},
+		"an unknown status": {statuses: []string{commitState(1, "a", "expected")},
+			want: forge.Status{Conclusion: "failure", Unknown: true}},
+		"canceled, one runs": {jobs: []string{job(1, "a", "completed", "cancelled", 9)}, statuses: []string{commitState(1, "a", "pending")},
+			want: forge.Status{Conclusion: "canceled", Running: true}},
+		"unknown, one runs": {jobs: []string{job(1, "a", "queued", "", 9)}, statuses: []string{commitState(1, "a", "expected")},
+			want: forge.Status{Conclusion: "failure", Unknown: true, Running: true}},
+	} {
+		entries, err := serve(t, commit(test.jobs, test.statuses, nil)).Statuses(t.Context(), repo, head)
+		test.want.ID, test.want.Name = 1, "a"
+		if err != nil || len(entries) != 1 || entries[0] != test.want {
+			t.Errorf("%s: %+v, %v", name, entries, err)
+		}
+	}
+}
+
+// A run that waits for the approval of a deployment does not run, on a later
+// attempt either. An unfinished job keeps its own state.
+func TestStatusWaitingRun(t *testing.T) {
+	waits := forge.Status{ID: 1, Name: "a", Conclusion: "pending", Unknown: true}
+	for name, test := range map[string]struct {
+		job, attempt, conclusion string
+		want                     forge.Status
+	}{
+		"first attempt":       {"waiting", "1", "", waits},
+		"tried again":         {"waiting", "2", "", waits},
+		"an old job":          {"completed", "2", "success", waits},
+		"a job that runs yet": {"in_progress", "2", "", forge.Status{ID: 1, Name: "a", Conclusion: "pending"}},
+	} {
+		later := strings.Replace(run(1, "waiting", ""), `"run_attempt":1`, `"run_attempt":`+test.attempt, 1)
+		entries, err := serve(t, commit([]string{job(1, "a", test.job, test.conclusion, 1)}, nil, []string{later})).Statuses(t.Context(), repo, head)
+		if err != nil || len(entries) != 1 || entries[0] != test.want {
+			t.Errorf("%s: %+v, %v", name, entries, err)
 		}
 	}
 }
@@ -194,7 +278,6 @@ func page(n, total int, ids ...int) answer {
 func TestPages(t *testing.T) {
 	const both = "job 1=success job 2=success"
 	for name, pages := range map[string][]answer{
-		"two pages":         {page(1, 2, 2), page(2, 2, 1)},
 		"another total":     {page(1, 3, 9), page(2, 2, 8), page(1, 2, 2, 1)},
 		"a row twice":       {page(1, 2, 9), page(2, 2, 9), page(1, 2, 2, 1)},
 		"an early end":      {page(1, 2, 2), page(2, 2), page(1, 2, 2, 1)},

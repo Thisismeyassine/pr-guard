@@ -99,7 +99,10 @@ connection.
 - **`publish_requirements`:** different required checks can have the same `name`.
 - **`ci_status`:** `checks` has only the current result of each check. Superseded
   attempts and statuses are left out. Entries with the same `name` are different
-  checks. `run` and `attempt` are both absent if the check has no run.
+  checks. `run` and `attempt` are both absent if the check has no run. A skipped
+  result of a run that only the closing of a pull request started does not replace a
+  finished one, if the forge proves this. This holds for every operation that uses the
+  results.
 
 A backend must also follow these rules:
 
@@ -139,13 +142,15 @@ from its author. If several steps apply, the value is the first one in this tabl
 | `address_review` | A review asks for changes. Read `findings`, if present. |
 | `release_hold` | Your own hold stops the merge. |
 | `wait` | Something still runs without you, such as checks, a review or a merge, even if another person must act after it. Read the state again later. |
-| `ask_maintainer` | Nothing runs, and only another person can continue. For example, only the hold of another owner is left. |
+| `ask_maintainer` | Nothing that the backend waits for runs, and only another person can continue. For example, only the hold of another owner is left. |
 
 Treat an unknown value as `ask_maintainer`. Without `next_step`, the backend does
 not say what to do, which is not the same as `wait`. The step describes the moment
 of the read and gives no permission to merge.
 
 A backend gives `ask_maintainer`, never `wait`, for a state that it does not know.
+It can also give `ask_maintainer` for a required check that has not started for too
+long, if the forge says that it has not started. Such a check stays `pending`.
 If it cannot read everything that the step depends on, it leaves `next_step` out.
 A closed or merged pull request has none.
 
@@ -180,7 +185,9 @@ then pass the `cursor` of the last result. Reads do not consume events.
   example with `status`, and start again with `after: 0`, which fits every head.
 - Cursors are ordered, but can have gaps. Do not calculate the next one.
 - `ci_completed` has a higher cursor than `after`, and the `run` and `attempt` that
-  it is about. Its `head` is the commit of that run.
+  it is about. Its `head` is the commit of that run. A forge can count attempts for
+  each job. Then there is one event for each job that ends, and several events can have
+  the same `run` and `attempt`.
 - `timeout` and [`settled`](#waiting-until-settled) have the cursor from `after`, no
   `run` or `attempt`, and the `head` at the end of the wait. A timeout is not a
   failed check.
@@ -270,14 +277,14 @@ For `refused`:
 | `unknown_cursor` | The wait cannot start from this cursor. It can belong to another commit. | yes | Read the current state and start again with `after: 0`. |
 | `requirements_not_met` | A rule of the backend is not met, for example by the content or the state of a workspace. | | Correct what [`problems`](#problems) says, then look at the current state. |
 | `ambiguous_match` | More than one open pull request matches the workspace. | yes | Ask a maintainer. Do not repeat the request. |
-| `pull_request_closed` | The pull request for this commit is closed or merged. | yes | Do not repeat the request. Read `lanes` and `workflow_status` to see which. |
+| `pull_request_closed` | The pull request for this commit, or of the workspace, is closed or merged. | yes | Do not repeat the request. Read `lanes` and `workflow_status` to see which. |
 | `pull_request_open` | The workspace has an open pull request. | | Wait until the pull request is merged or closed. If nobody needs it, ask a maintainer to close it. |
 | `local_changes` | The workspace has work that exists nowhere else. | | Look at it with `preview`. Publish it, or give it up with [`retire`](#retire). For `refresh` and `resolve`, see [their conditions](#refresh-and-resolve). |
 | `unknown_workspace` | No workspace has this handle, or the caller may not know that one does. | | Look for the workspace with `lanes`. Do not conclude that it does not exist. |
 | `not_holder` | Your connection does not [hold](#holder-and-lease) the workspace. | | Claim it, then look at its current state. |
 | `held` | Another connection holds the workspace and its lease has not ended. | | Leave the files alone. Claim again later. |
 | `busy` | A write to the workspace is running, or a program still uses its files. | | Try again later. |
-| `unresolved` | An earlier write to the workspace has no confirmed end. | | If a `refresh` has left a merge, [finish it](#refresh-and-resolve). For a publication, see [how to finish it](#an-unfinished-publication). Do not repeat another write. |
+| `unresolved` | An earlier write to the workspace has no confirmed end. | | If a `refresh` has left a merge or an unconfirmed push, or holds a conflict, [finish it](#refresh-and-resolve). For a publication, see [how to finish it](#an-unfinished-publication). Do not repeat another write. |
 
 The last ten are only for [workspace operations](#workspace-operations).
 
@@ -356,7 +363,7 @@ apply to both.
 The program reads one JSON object from stdin, up to the end of the stream:
 
 ```json
-{"version":1,"session":"4d7a…","operation":"status","arguments":{"repository":"sample","pull_request":7}}
+{"version":1,"session":"4d7a…","client":"example-agent","operation":"status","arguments":{"repository":"sample","pull_request":7}}
 ```
 
 - `arguments` has only the validated [arguments](#read-operations) of the
@@ -364,6 +371,10 @@ The program reads one JSON object from stdin, up to the end of the stream:
 - `session` labels the connection with 64 hex digits. Only a read from the
   command line has none. It identifies no user and grants nothing: the program authorizes
   every request from its own configuration.
+- `client` is the name that the MCP client gives for itself, 1 to 100 printable ASCII
+  characters, for example to label a pull request. It is not proof of who calls: a client
+  can send any name, so never use it to allow something. It is absent for another name or
+  none, on the command line and in [`release`](#holder-and-lease).
 - Later versions of the adapter can add fields. Ignore unknown ones.
 
 It writes one JSON object to stdout and exits with status 0, whatever the outcome:
@@ -434,7 +445,7 @@ failure in a valid way.
 | Run time of `release` | 5 seconds |
 | Run time of `wait_event` | `timeout_ms` plus 60 seconds |
 | Request and reply | 1 MiB each |
-| Programs at the same time | 16 for each adapter, at most 8 of them `wait_event` |
+| Programs at the same time | Default 16 for each adapter, at most 8 of them `wait_event`; configurable up to 128 programs and 127 waits (`max_waits < max_programs`) via `--max-programs` / `--max-waits` or built-in configuration |
 
 The program starts in `/` with only `PATH=/usr/local/bin:/usr/bin:/bin` in its
 environment and without a terminal. To set anything else, use a wrapper script
@@ -535,12 +546,14 @@ exit status. Both can contain private data.
 ## Workspace operations
 
 With a [backend program](#backend-programs), the MCP server also offers the tools
-`prepare`, `claim`, `preview`, `publish`, `hold`, `release_hold`, `refresh`, `resolve`
-and `retire`. With [`--config`](cli.md#built-in-backend), it offers only those that
-the built-in backend implements, so far `prepare` and `claim`. They have no command line form. The
-[ownership design](design/ownership-recovery.md) explains why the rules below
-exist. A backend must check these conditions in this order, before those of the
-operation itself:
+`prepare`, `claim`, `preview`, `publish`, `hold`, `release_hold`, `refresh`, `resolve` and
+`retire`. With [`--config`](cli.md#built-in-backend), it offers only those that the
+built-in backend implements, so far `prepare`, `claim`, `preview`, `publish`, `refresh`,
+`resolve`, `hold`, `release_hold` and [`retire`](cli.md#retire). It offers `publish`,
+`refresh` and `resolve` only if a repository has a choice about the secret scan. They have
+no command line form. The [ownership design](design/ownership-recovery.md) explains why
+the rules below exist. A backend must check these conditions in this order, before those
+of the operation itself:
 
 | Condition | Reason |
 | --- | --- |
@@ -567,7 +580,7 @@ above. `problems` says what to do.
 | The target branch was rewritten: its new tip does not contain a tip that the backend has seen. Each operation that needs the current target branch refuses, before it compares `base` or another commit ID with the tip. The backend never forces its old ref forward. | `refused`, `requirements_not_met`. A problem names the branch. The operator must deal with it. |
 | A check command or a scan could not run: a crash, a time limit or an invalid answer. | `preview`: `ok`, and the requirement is `missing`. A write: `refused`, `backend_unavailable`, and a problem names the check. It never passes. |
 | A check command or a scan ran and refused the change. | `preview`: `ok`, and the requirement is `failed`. A write: `refused`, `requirements_not_met`, and a problem has its text. |
-| `publish`, `refresh` and `resolve`: the backend requires a secret scan choice for each repository, and the operator has made none. | `refused`, `backend_unavailable`. A problem names the repository. |
+| `publish`, `refresh` and `resolve` with `complete`: the backend requires a secret scan choice for each repository, and the operator has made none. | `refused`, `backend_unavailable`. A problem names the repository. |
 | `retire` with `discard`, and the backend cannot discard yet. | `invalid_request`, `invalid_value` for `discard`, for every snapshot. |
 | A merge, fast-forward, checkout or `abort` would overwrite or remove an ignored or untracked file. | Nothing changes. `refused`, `local_changes`, and a problem names the file. See the one [exception](#files-in-the-way). |
 
@@ -583,21 +596,24 @@ write to the workspace now. The backend knows it by the
 [connection label](#backend-compatibility). No request has an argument for a
 principal or a label, and a handle proves nothing.
 
-`prepare` makes its connection the holder. The holder has a lease, 30 minutes by
-default. When the lease has ended, the holder can still write, but another
+`prepare` makes its connection the holder. The holder has a lease of 30
+minutes. When the lease has ended, the holder can still write, but another
 connection can claim.
 
 Each accepted request of the holder that names the handle renews the lease, also
 after it has ended. The new end is the time when the request completes plus the
 length of the lease. A request is accepted if it passed all checks, also when its
-outcome is `uncertain`. A refused request does not renew. A backend cuts a
-remaining time above the length of the lease to that length, so a clock change
-cannot extend a lease.
+outcome is `uncertain`. A refused request does not renew. A `preview` can leave
+the lease as it is while something else keeps every claim out of the workspace. A
+backend cuts a remaining time above the length of the lease to that length, so a clock
+change cannot extend a lease.
 
 [Claim](../internal/contract/claim.go) version 1 takes only `{"handle":"work-1"}`
-and makes the calling connection the holder. It changes no files, commits or
-forge state and does not continue unfinished work. It returns `repository`,
-`base` and `handle` with:
+and makes the calling connection the holder. It changes no work tree file, commit or
+forge state and does not continue unfinished work. It only settles an
+[unfinished publication](#an-unfinished-publication) before it answers, which can update
+the record and the index and fetch into the private clone. It returns
+`repository`, `base` and `handle` with:
 
 | Field | Meaning |
 | --- | --- |
@@ -625,10 +641,13 @@ that the write started have also ended. `prepare` and `publish` record the
 intended write before its first effect, and its end only when the evidence shows
 it. Without that end, and with no write running, the workspace is `unresolved`.
 
-Run `go test -race ./internal/sandbox -run TestOwnership` to exercise two
-principals, several connections, a changed clock, a restarted backend and
-requests during a push. The [test backend](../internal/sandbox/ownership.go)
-keeps its records in memory.
+The operator of the built-in backend can hold this lock for another program with
+[`run`](cli.md#run-a-program-in-a-workspace). `claim` and writes then get `busy`.
+
+Run `go test -race ./internal/backend ./internal/workspace` to exercise two
+principals, several connections, leases that are too long after a clock change,
+damaged records and requests during a publication. The
+[built-in backend](../internal/workspace/holder.go) keeps its records on disk.
 
 ### Preparation
 
@@ -661,10 +680,11 @@ workspace of this repository with a handle that no earlier reply named. Its
 `holder` is `self` if you still have the same connection. If several match, ask
 the operator.
 
-Run `go test -race ./internal/... -run TestPrepare` to exercise two sessions
-and real linked Git worktrees. Only the [test backend](../internal/sandbox/sandbox.go)
-creates them, under an exclusively controlled temporary directory. It models
-substitution between calls, not a hostile process racing filesystem access.
+Run `go test -race ./internal/backend ./internal/workspace -run 'TestPrepare|TestCreate'`
+to exercise real linked Git worktrees, existing directories and links, and
+preparations that fail or are killed. The
+[built-in backend](../internal/workspace/create.go) creates them. The tests do not
+model a hostile process that races filesystem access.
 
 ### Preview
 
@@ -704,6 +724,12 @@ A program answers, for example:
     with 1 to 4,000 characters and not blank. It has no effect until the client
     sends it.
 
+The current commit of the workspace can be one that the backend did not make, and
+`changes` can lack what is in it. If `publish` refuses such a commit, the backend says
+so in a requirement that is `failed`: its `name` tells that there is such a commit.
+The `snapshot` confirms that commit too, so look at it before you send
+[`discard`](#retire).
+
 An input never asks for a permission. Only the operator can give one, outside this
 contract. The client sends the values with [`publish`](#publication).
 
@@ -718,16 +744,21 @@ copy, the original path in `from`. Untracked files appear individually as
 `??`. Each requirement names its evidence state: `passed`, `failed` or `missing`.
 A successful preview means the report is available, not that checks passed.
 
-Run `go test -race ./internal/... -run TestPreview`. The disposable backend
-requires tests and adds a documentation check if either path touches `docs/`. With
-its remote, it also reports the tip and the inputs.
-It reports missing evidence rather than running checks. It compares against HEAD,
-which must be the prepared commit or the
-[recorded one](#an-unfinished-publication), and uses Git's rename detection.
-A move Git does not pair appears as separate removal and addition entries.
-The snapshot covers HEAD, `tip`, index entries, status and working files in
-this fixture. It grants no permission: a publisher must recheck the current
-state and evidence independently.
+Run `go test -race ./internal/backend ./internal/workspace -run
+'TestPreview|TestChanges|TestSnapshot|TestRefused|TestNested'`. The
+[built-in backend](../internal/workspace/snapshot.go) reports each configured check
+as `missing` and has no inputs. It runs the checks during `publish`. It reports the
+tip if it can read the remote branch. It compares against HEAD.
+If that is neither the prepared commit nor one that `publish` or `refresh` made, the first
+requirement is `failed` and names the commit. It reports a rename only for a staged
+removal and addition with the same content. Other moves appear as separate removal
+and addition entries. The snapshot covers HEAD, `tip`, index entries, status and
+working files. It grants no permission: a publisher must recheck the current state
+and evidence independently.
+
+A preview can first settle an [unfinished publication](#an-unfinished-publication),
+also for a connection that is not the holder. That changes only the record and the
+index of the workspace, and can fetch commits into the clone.
 
 ### Publication
 
@@ -749,7 +780,9 @@ workspace, pushes the commit and opens a pull request if there is none:
 
 An open pull request also keeps its description, with the edits made on the forge, also
 when a publication moves its head. The exception is a backend whose operator has set it
-up to write the description for each head, for example with a command. It can then
+up to write the description for each head, for example with a command. Such a backend can
+also write the commit message and the title of a new pull request from `title`, `body`
+and `inputs`. It can then
 replace the description after `publish`, `refresh` or `resolve` has moved the head, and
 in a repeat that finishes such a write. This replaces edits made on the forge. The title
 stays. The backend reads the head again right before it writes, and never writes a text
@@ -802,12 +835,13 @@ never publish a later edit.
 The backend records the request and the expected tip before the first effect. It
 records the commit before the push, or proves afterwards from the record, including the
 content, that the commit in the workspace is the recorded one. If no write is running,
-it compares this record with the workspace and the remote before each claim, preview and
-write:
+it compares this record with the workspace and the remote before each claim and preview,
+and before a write that needs the result. A `hold` or `release_hold` does not compare and
+is refused while the record is open:
 
 | Evidence | Meaning |
 | --- | --- |
-| No commit was made. | The record is closed, and that of an unfinished publication below it applies again. Start again with a preview. |
+| No commit was made, or the workspace is back at the commit before it and the remote branch does not have it. | The record is closed, and that of an unfinished publication below it applies again. Start again with a preview. |
 | The remote branch contains the commit, also below newer ones. | The push is confirmed and the record is closed. Empty `paths` open a missing pull request. |
 | The commit is only in the workspace, also below newer ones. | It stays `unresolved`, but `publish` finishes it with a repeat or with empty `paths`. [`retire`](#retire) with `discard` is accepted too, and [`refresh`](#refresh-and-resolve) unless the backend wants the publication finished first. A backend can also accept a new change on top of the commit. If it does not, it refuses that with `requirements_not_met` and says in [`problems`](#problems) what to do first. |
 | The remote cannot be read. | It stays `unresolved`, and writes are refused. Try again later. |
@@ -817,14 +851,29 @@ Before `publish` pushes or opens a pull request, the backend reads the matching 
 closed ones too. If one with the recorded commit as its head is closed or merged, it
 closes the record, writes nothing and refuses with `pull_request_closed` for `handle`.
 
-Without a record, empty `paths` can only confirm a pull request that already exists.
-Otherwise the answer is `requirements_not_met`.
+A backend can refuse a new change with `pull_request_closed` for `handle`, before it
+writes anything, if no matching pull request is open but one is closed or merged. A new
+pull request would have the old commits again.
 
-Run `go test -race ./internal/... -run 'TestPublish|TestOwnership'`. The
-[test backend](../internal/sandbox/publish.go) owns a temporary worktree and a local
-bare remote. It accepts one fully staged change from a detached HEAD, and simulates the
-checks and the pull request. It drops replies after the commit, the push and the pull
-request to show that each publication has one effect.
+A backend can answer `refused` with `requirements_not_met` for a push that the forge
+refused, also after it has made the commit. It does this only with proof that this push
+changed nothing: the forge refused before anything was sent, or it refused the branch and
+the branch has not changed. The publication is then unfinished, and `problems` says what
+to check. A push without a confirmed end and without this proof stays `uncertain`.
+
+If no time is left for the push after the commit, the answer is `refused` with
+`backend_unavailable`: nothing was sent. A problem names the step that used the time. The
+publication is unfinished.
+
+Without a record, empty `paths` can only confirm a pull request that already exists. A
+backend can also refuse that. In every other case, and for that refusal, the answer is
+`requirements_not_met`. The built-in backend always refuses.
+
+Run `go test -race ./internal/backend ./internal/publish`. The
+[built-in backend](../internal/backend/publish.go) publishes to a local bare remote and
+a fake forge. The tests drop replies after the commit, the push, the pull request and
+the description, and end a call during the push. They show that each publication has at
+most one effect of each kind.
 
 ### Forge writes
 
@@ -845,7 +894,7 @@ was lost can still arrive after its repeat. The effect is visible in the forge:
 | Late write | Effect | What the client does next |
 | --- | --- | --- |
 | `hold` | Another hold of yours, also after you released the first one. | Call `hold` to get its ID, then release it. |
-| `release_hold` | The hold is gone, even if a later `hold` confirmed it. The pull request can then be merged, and that cannot be undone. | Prevent this: repeat `release_hold` before a new [`hold`](#holds). |
+| `release_hold` | The hold is gone, even if a later `hold` confirmed it. The pull request can then be merged, and that cannot be undone. | Prevent this: repeat `release_hold` before a new [`hold`](#holds). This makes it less likely, but does not exclude it. |
 
 ### Holds
 
@@ -915,6 +964,8 @@ A later version can add values. Never treat an unknown one as `none`.
 After an uncertain `release_hold`, repeat it until the result is `ok`, `not_found` for
 `hold`, or `pull_request_closed` before you call `hold` again. Otherwise the late
 release can remove the hold that `hold` confirmed, and the pull request can be merged.
+If the forge has only one shared hold, a late release can also remove the hold of
+another principal, and it can arrive even after a repeat that was `ok`.
 After `stale_revision`, read the current head and repeat with that one: the hold
 belongs to the pull request, not to the commit.
 
@@ -986,7 +1037,8 @@ is not complete, and left out otherwise. Never treat an unknown `state` as `curr
   their result to it, never forced. With `ok`, the push is confirmed. A commit that an
   interrupted publication left only in the workspace is pushed with it. The state is
   then `updated`, also if `base` has not moved. Neither operation creates a remote
-  branch or a pull request.
+  branch or a pull request. If the push has no confirmed end, the workspace is
+  `unresolved` until a `refresh` or a `publish` confirms it.
 - **Moved remote branch:** if the remote branch only has more commits than the
   workspace, for example because the forge merged the target branch into it,
   `refresh` first takes them over.
@@ -1023,7 +1075,7 @@ After the [conditions for every write](#workspace-operations), the backend check
 | `refresh`: the workspace has commits of its own but no remote branch, and the target branch has moved. The backend may refuse this or merge in the workspace. If the target branch has not moved, the state is `current`. | `requirements_not_met`. `problems` says to finish the publication first. |
 | `refresh`: the workspace has the commit of a publication, but its pull request is not confirmed. A backend that opens pull requests may refuse this, also if the target branch has not moved. | `requirements_not_met`. `problems` says to finish the publication first. |
 | `refresh`: a merge is held, the target branch has moved, and the backend cannot move the merge to the new tip. Abort, then refresh again. | `requirements_not_met` |
-| `resolve`: a file outside the merge has changed. | `local_changes` |
+| `resolve`, or a `refresh` that moves the held merge: a file outside the merge has changed. | `local_changes` |
 | `complete`: a conflict is not resolved, or `keep` names a file that is not in conflict or still has markers. | `requirements_not_met`. `problems` names the file. |
 | `complete`: the target branch has moved, and it was not [rewritten](#one-reason-for-one-problem). | `stale_revision`. Call `refresh`. |
 
@@ -1119,7 +1171,9 @@ landed) if after a fresh fetch one of these is true:
   differs between the commit and its merge base with the target tip. This covers a
   squash. A change that was reverted, landed only in part or followed by another edit of
   the same path is not proven. Without a changed path there is no proof either: the
-  earlier commits can hold work that the last one took back.
+  earlier commits can hold work that the last one took back. The built-in backend looks
+  for this at each path: if a commit of the work changed one and a later commit put it
+  back, there is no proof. An earlier version of a path that landed needs none.
 
 The state of a pull request, a tag, another ref or similar content proves nothing. A
 failed fetch, a missing object or an unclear history means that the work has not landed.
@@ -1140,8 +1194,8 @@ entry appears once:
 
 | `kind` | `name` |
 | --- | --- |
-| `branch` | A Git branch, or the full name of another ref, that contains the commits |
-| `commit` | The full ID of a commit that can still be fetched, for example from a closed pull request |
+| `branch` | A Git branch, or the full name of another ref, that contains the commits or some of them |
+| `commit` | The full ID of a commit that can still be fetched, for example from a closed pull request, or that is in an `archive` of the same list |
 | `archive` | A label under which the operator finds the saved files. It has up to 255 ASCII letters, digits, `.`, `_` and `-` and starts with a letter or digit. |
 
 A name is never a path on the host. Treat an unknown `kind` as work that still exists.
@@ -1156,6 +1210,9 @@ these in this order:
 | Without `discard`: there are uncommitted changes, or commits that exist only in the workspace. | `local_changes` |
 | There is an ignored file that the backend can neither keep nor create again, also with `discard`. `problems` names the file, relative to the workspace. Move or delete it, then retire again. | `local_changes` |
 | A program still uses the files. | `busy` |
+
+This `busy` is what a check saw at one moment, not a lock. A backend may not see the
+programs of other users or containers.
 
 - **Without `discard`,** no work is lost. Without an entry in `kept`, the backend
   deletes only what is in the target branch, and ignored files that can be created
@@ -1172,12 +1229,16 @@ these in this order:
 - `retire` never deletes a remote branch whose tip is not in the target branch as
   defined above, also with `discard`. It may delete one whose tip is, and `kept` does not
   name that one. The backend deletes it last and only at the tip that it has checked. An earlier deletion would change the snapshot,
-  and a repeat with `discard` would be refused.
+  and a repeat with `discard` would be refused. A repeat proves this again.
+  If the branch has moved since, or its tip is no longer proven, it stays and `kept` names it.
+- Without `discard`, it is also accepted while a publication or the push of a `refresh`
+  is unresolved, if the recorded commit is on the remote branch or has landed in the
+  target branch: it is then not only in the workspace.
 - A backend that cannot discard yet says so [as above](#one-reason-for-one-problem). It
   checks this before the conditions of this table.
 - With `discard`, it is also accepted while a [publication](#an-unfinished-publication)
-  is unresolved, if the backend can read the remote. A held merge must be
-  [completed or aborted](#refresh-and-resolve) first.
+  or the push of a `refresh` is unresolved, if the backend can read the remote. A held
+  merge must be [completed or aborted](#refresh-and-resolve) first.
 
 After `ok`, `lanes` no longer has the workspace. A backend must never use its handle
 again, so that a late repeat cannot remove another workspace.

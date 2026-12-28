@@ -1,0 +1,651 @@
+//go:build unix
+
+package backend
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mikomiel/pr-guard/internal/config"
+	"github.com/mikomiel/pr-guard/internal/contract"
+	"github.com/mikomiel/pr-guard/internal/store"
+)
+
+const nextHead = "89abcdef0123456789abcdef0123456789abcdef"
+
+// shortPolls makes a wait read again after a short time.
+func shortPolls(t *testing.T, interval time.Duration) {
+	t.Helper()
+	old := pollInterval
+	t.Cleanup(func() { pollInterval = old })
+	pollInterval = interval
+}
+
+// waitForge is a Forgejo with one pull request that changes during a wait.
+type waitForge struct {
+	sync.Mutex
+	head, state string
+	// required is the state of the check test of head.
+	required string
+	reviews  []map[string]any
+	// code is the answer to a read whose path ends with the key.
+	code map[string]int
+	// entries are the results that Forgejo Actions wrote for each commit, and
+	// runs those runs by their number. Without entries of head there is only
+	// the required check.
+	entries map[string][]fakeEntry
+	runs    map[int]*fakeRun
+	// next runs before the answer to a read of the pull request. n counts them.
+	next func(f *waitForge, n int)
+	n    int
+	// runReads counts the reads of runs and their jobs.
+	runReads int
+}
+
+func newWaitForge(t *testing.T, next func(*waitForge, int)) (*waitForge, *config.Config) {
+	t.Helper()
+	f := &waitForge{head: head, state: "open", required: "pending", code: map[string]int{}, next: next}
+	server := httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(server.Close)
+	cfg, _ := load(t, strings.Replace(forgeFile(server.URL, "%TOKEN%"), `"test", "build"`, `"test"`, 1))
+	return f, cfg
+}
+
+func (f *waitForge) serve(w http.ResponseWriter, r *http.Request) {
+	f.Lock()
+	defer f.Unlock()
+	path := strings.TrimPrefix(r.URL.Path, "/api/v1/repos/owner/name/")
+	if path == "pulls/7" {
+		f.n++
+		if f.next != nil {
+			f.next(f, f.n)
+		}
+	}
+	if strings.HasPrefix(path, "actions/runs") {
+		f.runReads++
+	}
+	for suffix, code := range f.code {
+		if strings.HasSuffix(path, suffix) {
+			w.WriteHeader(code)
+			return
+		}
+	}
+	list := func(rows ...map[string]any) {
+		w.Header().Set("X-Total-Count", strconv.Itoa(len(rows)))
+		json.NewEncoder(w).Encode(append([]map[string]any{}, rows...))
+	}
+	switch path {
+	case "git/refs/pull/7/head":
+		io.WriteString(w, `[{"ref":"refs/pull/7/head","object":{"sha":"`+f.head+`"}}]`)
+	case "pulls/7":
+		json.NewEncoder(w).Encode(map[string]any{"number": 7, "state": f.state, "merged": false, "draft": false,
+			"mergeable": true, "head": map[string]any{"sha": f.head}, "base": map[string]any{"ref": "main"}})
+	case "pulls/7/reviews":
+		list(f.reviews...)
+	case "statuses/" + f.head:
+		if entries, found := f.entries[f.head]; found {
+			list(f.rows(entries)...)
+			return
+		}
+		list(map[string]any{"id": 1, "context": "test", "status": f.required, "description": "", "target_url": "", "creator": nil})
+	default:
+		f.serveRuns(w, r, path)
+	}
+}
+
+// waited is the reply to a wait for pull request 7. more holds more arguments.
+func waited(t *testing.T, cfg *config.Config, more string) string {
+	t.Helper()
+	return ask(t, cfg, "wait_event", `{"pull_request":7,`+more+`}`)
+}
+
+func eventReply(head, event string, cursor int64) string {
+	return `{"version":1,"outcome":"ok","data":{"synthetic":false,"repository":"sample","pull_request":7,"head":"` + head +
+		`","cursor":` + strconv.FormatInt(cursor, 10) + `,"event":"` + event + `"}}`
+}
+
+const (
+	settle    = `"after":0,"timeout_ms":10000,"until":"settled"`
+	shortly   = `"after":0,"timeout_ms":20,"until":"settled"`
+	badCursor = `{"version":1,"outcome":"refused","reason":"unknown_cursor","field":"after"}`
+	notThere  = `{"version":1,"outcome":"refused","reason":"not_found","field":"pull_request"}`
+)
+
+// answers sets the code of one read, and of no other.
+func answers(suffix string, code int) func(*waitForge, int) {
+	return func(f *waitForge, _ int) { f.code = map[string]int{suffix: code} }
+}
+
+func TestWaitUntilSettled(t *testing.T) {
+	shortPolls(t, time.Millisecond)
+	passed := func(f *waitForge, _ int) { f.required = "success" }
+	for name, test := range map[string]struct {
+		next func(*waitForge, int)
+		args string
+		want string
+		// reads is the number of reads of the pull request; 0 is any.
+		reads int
+	}{
+		"at once": {passed, settle, eventReply(head, "settled", 0), 1},
+		"closed": {func(f *waitForge, _ int) {
+			f.state = "closed"
+			f.code["reviews"] = http.StatusTeapot
+		}, settle, eventReply(head, "settled", 0), 1},
+		"later, on a new head": {func(f *waitForge, n int) {
+			switch n {
+			case 2:
+				f.head = nextHead
+			case 3:
+				f.required = "failure"
+			}
+		}, settle, eventReply(nextHead, "settled", 0), 3},
+		"after failed reads": {func(f *waitForge, n int) {
+			f.required = "success"
+			failed := map[int]string{1: "pulls/7", 2: "reviews", 3: "statuses/" + head}[n]
+			f.code = map[string]int{}
+			if failed != "" {
+				f.code[failed] = http.StatusBadGateway
+			}
+		}, settle, eventReply(head, "settled", 0), 4},
+		"not found for a time": {func(f *waitForge, n int) {
+			f.code = map[string]int{}
+			switch n {
+			case 2:
+				f.code["pulls/7"] = http.StatusNotFound
+			case 3:
+				f.required = "success"
+			}
+		}, settle, eventReply(head, "settled", 0), 3},
+		"timeout": {nil, shortly, eventReply(head, "timeout", 0), 0},
+		// Passed, but no review can be read: an absent next step never settles.
+		"no next step": {func(f *waitForge, n int) {
+			passed(f, n)
+			f.code["reviews"] = http.StatusBadGateway
+		}, shortly, eventReply(head, "timeout", 0), 0},
+		// Nobody knows the head at the end.
+		"last reads fail": {func(f *waitForge, n int) {
+			if n > 1 {
+				f.code["pulls/7"] = http.StatusBadGateway
+			}
+		}, `"after":0,"timeout_ms":1000,"until":"settled"`, refused, 0},
+		"rate limit":       {answers("pulls/7", http.StatusTooManyRequests), settle, refused, 1},
+		"rate limit later": {answers("reviews", http.StatusTooManyRequests), settle, refused, 1},
+		"not permitted":    {answers("reviews", http.StatusForbidden), settle, refused, 1},
+		"no such pull":     {answers("pulls/7", http.StatusNotFound), settle, notThere, 1},
+		"a foreign cursor": {nil, `"after":1,"timeout_ms":1,"until":"settled"`, badCursor, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, cfg := newWaitForge(t, test.next)
+			if got := waited(t, cfg, test.args); got != test.want {
+				t.Errorf("got %s, want %s", got, test.want)
+			}
+			f.Lock()
+			defer f.Unlock()
+			if test.reads != 0 && f.n != test.reads {
+				t.Errorf("%d reads of the pull request, want %d", f.n, test.reads)
+			}
+		})
+	}
+}
+
+// Reads are pollInterval apart and the last one is at the timeout. A wait shorter
+// than the interval reads at once and at the timeout.
+func TestWaitInterval(t *testing.T) {
+	const interval = 200 * time.Millisecond
+	shortPolls(t, interval)
+	for _, test := range []struct {
+		timeout time.Duration
+		reads   int
+	}{{interval / 2, 2}, {interval * 7 / 2, 4}} {
+		var at []time.Time
+		_, cfg := newWaitForge(t, func(*waitForge, int) { at = append(at, time.Now()) })
+		start := time.Now()
+		got := waited(t, cfg, `"after":0,"until":"settled","timeout_ms":`+strconv.FormatInt(test.timeout.Milliseconds(), 10))
+		took := time.Since(start)
+		if got != eventReply(head, "timeout", 0) || took < test.timeout {
+			t.Errorf("%v: %s after %v", test.timeout, got, took)
+		}
+		// A slow machine can make fewer reads, never more.
+		if len(at) == 0 || len(at) > test.reads || at[len(at)-1].Sub(start) < test.timeout {
+			t.Fatalf("%v: %d reads at %v, start %v", test.timeout, len(at), at, start)
+		}
+		for i := 1; i < len(at) && test.timeout > interval; i++ {
+			// The times are those of the server, so with some room.
+			if gap := at[i].Sub(at[i-1]); gap < interval*9/10 {
+				t.Errorf("%v: read %d after %v", test.timeout, i+1, gap)
+			}
+		}
+	}
+}
+
+// A timeout comes from a read at the end: in a wait shorter than the interval,
+// and after a read that itself ends too late.
+func TestWaitLastRead(t *testing.T) {
+	shortPolls(t, time.Second)
+	moved := eventReply(nextHead, "timeout", 0)
+	for name, test := range map[string]struct {
+		slow        time.Duration
+		after, want string
+	}{
+		"short wait": {0, "0", moved},
+		"slow read":  {300 * time.Millisecond, "0", moved},
+		// A moved head is never a timeout for a cursor.
+		"with a cursor": {0, strconv.FormatInt(cursorMark("owner/name", 7, head)|1, 10), badCursor},
+	} {
+		_, cfg := newWaitForge(t, func(f *waitForge, n int) {
+			switch n {
+			case 1:
+				time.Sleep(test.slow)
+			case 2:
+				f.head = nextHead
+			}
+		})
+		got := waited(t, cfg, `"after":`+test.after+`,"timeout_ms":200,"until":"settled"`)
+		if got != test.want {
+			t.Errorf("%s: got %s, want %s", name, got, test.want)
+		}
+	}
+}
+
+func TestWaitArguments(t *testing.T) {
+	_, cfg := newWaitForge(t, nil)
+	for _, args := range []string{`"after":-1,"timeout_ms":1`, `"after":0,"timeout_ms":0`, `"after":0,"timeout_ms":7200001`,
+		`"after":0,"timeout_ms":1,"until":"other"`} {
+		request := `{"version":1,"operation":"wait_event","arguments":{"pull_request":7,` + args + `}}`
+		if err := Serve(cfg, strings.NewReader(request), io.Discard, watch); err == nil {
+			t.Errorf("%s: no error", args)
+		}
+	}
+	if got := ask(t, cfg, "wait_event", `{"repository":"other","pull_request":7,`+settle+`}`); !strings.Contains(got, `"field":"repository"`) {
+		t.Error(got)
+	}
+}
+
+// If isSettled aborts on context deadline or cancellation during the final poll,
+// await must not report a timeout.
+func TestWaitSettledFinalPollContextDone(t *testing.T) {
+	shortPolls(t, time.Millisecond)
+	for name, kind := range map[string]string{
+		"deadline": "deadline",
+		"canceled": "canceled",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f := &waitForge{head: head, state: "open", required: "pending", code: map[string]int{}}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/reviews") {
+					if kind == "canceled" {
+						cancel()
+					}
+					<-r.Context().Done()
+					return
+				}
+				f.serve(w, r)
+			}))
+			t.Cleanup(server.Close)
+			cfg, _ := load(t, strings.Replace(forgeFile(server.URL, "%TOKEN%"), `"test", "build"`, `"test"`, 1))
+			if kind == "deadline" {
+				var stop context.CancelFunc
+				ctx, stop = context.WithTimeout(ctx, 50*time.Millisecond)
+				defer stop()
+			}
+			reader, token, err := connect(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := await(ctx, cfg, reader, cfg.Repositories[0], token,
+				waitArguments{PullRequest: 7, Until: contract.UntilSettled}, time.Now().Add(-time.Millisecond))
+			if got != unavailable {
+				t.Errorf("got %+v, want unavailable", got)
+			}
+		})
+	}
+}
+
+// Oversized reviews or history replies fail fast in wait_event instead of
+// retrying every poll until timeout.
+func TestWaitOversizedReplyFailsFast(t *testing.T) {
+	shortPolls(t, time.Millisecond)
+	for _, path := range []string{"reviews", "timeline"} {
+		t.Run(path, func(t *testing.T) {
+			f := &waitForge{head: head, state: "open", required: "success", code: map[string]int{}}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if path == "reviews" && strings.HasSuffix(r.URL.Path, "/reviews") {
+					w.Header().Set("X-Total-Count", "1")
+					io.WriteString(w, "[]"+strings.Repeat(" ", 4<<20))
+					return
+				}
+				if path == "timeline" && strings.HasSuffix(r.URL.Path, "/labels") && !strings.Contains(r.URL.Path, "/issues/") {
+					w.Header().Set("X-Total-Count", "1")
+					io.WriteString(w, `[{"id":5,"name":"hold","exclusive":false}]`)
+					return
+				}
+				if path == "timeline" && strings.HasSuffix(r.URL.Path, "/issues/7/labels") {
+					io.WriteString(w, "[]")
+					return
+				}
+				if path == "timeline" && strings.HasSuffix(r.URL.Path, "/issues/7/timeline") {
+					w.Header().Set("X-Total-Count", "1")
+					io.WriteString(w, "[]"+strings.Repeat(" ", 4<<20))
+					return
+				}
+				f.serve(w, r)
+			}))
+			t.Cleanup(server.Close)
+			cfgText := strings.Replace(forgeFile(server.URL, "%TOKEN%"), `"test", "build"`, `"test"`, 1)
+			if path == "timeline" {
+				stateDir := t.TempDir()
+				records, err := store.Open(stateDir, "holds")
+				if err != nil {
+					t.Fatal(err)
+				}
+				sum := sha256.Sum256([]byte("owner/name#7"))
+				lock, err := records.Lock(fmt.Sprintf("p-%x", sum[:16]))
+				if err != nil {
+					records.Close()
+					t.Fatal(err)
+				}
+				err = lock.Write(1, map[string]any{
+					"actor": 0, "asked": 1, "since": nil, "until": nil,
+					"holds": []map[string]any{{"id": 1, "owner": "bot", "mark": 0, "confirmed": true}},
+				})
+				lock.Close()
+				records.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfgText = "state_dir = " + strconv.Quote(stateDir) + "\nprincipal = \"bot\"\n" +
+					strings.Replace(cfgText, "[forge]\n", "[forge]\nhold_label = \"hold\"\n", 1)
+			}
+			cfg, _ := load(t, cfgText)
+			if got := waited(t, cfg, settle); got != refused {
+				t.Errorf("got %s, want %s", got, refused)
+			}
+			f.Lock()
+			defer f.Unlock()
+			if f.n != 1 {
+				t.Errorf("%d polls, want 1", f.n)
+			}
+		})
+	}
+}
+
+func tokenCommand(t *testing.T, tokens ...string) (string, func() int) {
+	t.Helper()
+	dir := t.TempDir()
+	countFile := filepath.Join(dir, "count")
+	script := filepath.Join(dir, "token.sh")
+	var body strings.Builder
+	body.WriteString("#!/bin/sh\n")
+	body.WriteString("n=$(cat '" + countFile + "' 2>/dev/null || echo 0)\n")
+	body.WriteString("n=$((n+1))\n")
+	body.WriteString("echo \"$n\" > '" + countFile + "'\n")
+	body.WriteString("case \"$n\" in\n")
+	for i, tok := range tokens {
+		fmt.Fprintf(&body, "  %d) echo '%s' ;;\n", i+1, tok)
+	}
+	fmt.Fprintf(&body, "  *) echo '%s' ;;\n", tokens[len(tokens)-1])
+	body.WriteString("esac\n")
+	if err := os.WriteFile(script, []byte(body.String()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	calls := func() int {
+		raw, err := os.ReadFile(countFile)
+		if err != nil {
+			return 0
+		}
+		n, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+		return n
+	}
+	return fmt.Sprintf("{ command = [%q], timeout_seconds = 5 }", script), calls
+}
+
+func TestWaitRefreshesCommandTokenOn401(t *testing.T) {
+	shortPolls(t, time.Millisecond)
+	t.Run("pulls_three_refreshes_then_settles", func(t *testing.T) {
+		var mu sync.Mutex
+		accepted := "tok-1"
+		expired := 0
+		f := &waitForge{head: head, state: "open", required: "pending", code: map[string]int{}}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			if r.Header.Get("Authorization") != "token "+accepted {
+				mu.Unlock()
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/pulls/7") {
+				expired++
+				switch expired {
+				case 2:
+					accepted = "tok-2"
+					mu.Unlock()
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				case 4:
+					accepted = "tok-3"
+					mu.Unlock()
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				case 6:
+					accepted = "tok-4"
+					mu.Unlock()
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				case 7:
+					f.Lock()
+					f.required = "success"
+					f.Unlock()
+				}
+			}
+			mu.Unlock()
+			f.serve(w, r)
+		}))
+		t.Cleanup(server.Close)
+		tok, calls := tokenCommand(t, "tok-1", "tok-2", "tok-3", "tok-4", "tok-5")
+		cfg, _ := load(t, strings.Replace(forgeFile(server.URL, tok), `"test", "build"`, `"test"`, 1))
+		if got := waited(t, cfg, settle); !strings.Contains(got, `"event":"settled"`) {
+			t.Fatalf("got %s, want settled", got)
+		}
+		if got := calls(); got != 4 {
+			t.Fatalf("token command called %d times, want 4", got)
+		}
+	})
+	t.Run("pulls_fourth_expiry_refused", func(t *testing.T) {
+		var mu sync.Mutex
+		accepted := "tok-1"
+		polls := 0
+		f := &waitForge{head: head, state: "open", required: "pending", code: map[string]int{}}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			if r.Header.Get("Authorization") != "token "+accepted {
+				mu.Unlock()
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/pulls/7") {
+				polls++
+				switch polls {
+				case 2, 4, 6, 8:
+					accepted = "tok-" + strconv.Itoa(polls/2+1)
+					mu.Unlock()
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+			}
+			mu.Unlock()
+			f.serve(w, r)
+		}))
+		t.Cleanup(server.Close)
+		tok, calls := tokenCommand(t, "tok-1", "tok-2", "tok-3", "tok-4", "tok-5")
+		cfg, _ := load(t, strings.Replace(forgeFile(server.URL, tok), `"test", "build"`, `"test"`, 1))
+		if got := waited(t, cfg, settle); got != refused {
+			t.Fatalf("got %s, want %s", got, refused)
+		}
+		if got := calls(); got != 4 {
+			t.Fatalf("token command called %d times, want 4", got)
+		}
+	})
+	t.Run("reviews_401_refreshes_and_settles", func(t *testing.T) {
+		f := &waitForge{head: head, state: "open", required: "success", code: map[string]int{}}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/reviews") && r.Header.Get("Authorization") != "token tok-2" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			f.serve(w, r)
+		}))
+		t.Cleanup(server.Close)
+		tok, calls := tokenCommand(t, "tok-1", "tok-2")
+		cfg, _ := load(t, strings.Replace(forgeFile(server.URL, tok), `"test", "build"`, `"test"`, 1))
+		if got := waited(t, cfg, settle); !strings.Contains(got, `"event":"settled"`) {
+			t.Fatalf("got %s, want settled", got)
+		}
+		if got := calls(); got != 2 {
+			t.Fatalf("token command called %d times, want 2", got)
+		}
+	})
+}
+
+func TestWaitTokenRefreshSkipsForbiddenRateLimitAndStatic(t *testing.T) {
+	shortPolls(t, time.Millisecond)
+	for name, tc := range map[string]struct {
+		code       int
+		retryAfter string
+		static     bool
+	}{
+		"403_plain":       {code: http.StatusForbidden},
+		"403_retry_after": {code: http.StatusForbidden, retryAfter: "60"},
+		"429":             {code: http.StatusTooManyRequests},
+		"401_static":      {code: http.StatusUnauthorized, static: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			polls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				polls++
+				mu.Unlock()
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(tc.code)
+			}))
+			t.Cleanup(server.Close)
+			tok := "%TOKEN%"
+			var calls func() int
+			if !tc.static {
+				tok, calls = tokenCommand(t, "tok-1", "tok-2")
+			}
+			cfg, _ := load(t, strings.Replace(forgeFile(server.URL, tok), `"test", "build"`, `"test"`, 1))
+			if got := waited(t, cfg, settle); got != refused {
+				t.Fatalf("got %s, want %s", got, refused)
+			}
+			mu.Lock()
+			gotPolls := polls
+			mu.Unlock()
+			if gotPolls != 1 {
+				t.Fatalf("polls=%d, want 1", gotPolls)
+			}
+			if calls != nil && calls() != 1 {
+				t.Fatalf("token calls=%d, want 1", calls())
+			}
+		})
+	}
+}
+
+func TestWaitTokenRefreshStopsOnUnchangedOrConsecutive401(t *testing.T) {
+	shortPolls(t, time.Millisecond)
+	for name, tc := range map[string]struct {
+		tokens    []string
+		wantPolls int
+	}{
+		"unchanged":       {tokens: []string{"tok-1", "tok-1"}, wantPolls: 1},
+		"consecutive_401": {tokens: []string{"tok-1", "tok-2", "tok-3"}, wantPolls: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			polls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				polls++
+				mu.Unlock()
+				w.WriteHeader(http.StatusUnauthorized)
+			}))
+			t.Cleanup(server.Close)
+			tok, calls := tokenCommand(t, tc.tokens...)
+			cfg, _ := load(t, strings.Replace(forgeFile(server.URL, tok), `"test", "build"`, `"test"`, 1))
+			if got := waited(t, cfg, settle); got != refused {
+				t.Fatalf("got %s, want %s", got, refused)
+			}
+			mu.Lock()
+			gotPolls := polls
+			mu.Unlock()
+			if gotPolls != tc.wantPolls {
+				t.Fatalf("polls=%d, want %d", gotPolls, tc.wantPolls)
+			}
+			if got := calls(); got != 2 {
+				t.Fatalf("token calls=%d, want 2", got)
+			}
+		})
+	}
+}
+
+func TestWaitCompletedMatchesAttempt1CanceledJob(t *testing.T) {
+	shortPolls(t, time.Millisecond)
+	for _, attempt := range []int{1, 2} {
+		t.Run("attempt-"+strconv.Itoa(attempt), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				path := strings.TrimPrefix(r.URL.Path, "/api/v1/repos/owner/name/")
+				switch path {
+				case "pulls/7":
+					io.WriteString(w, pull)
+				case "statuses/" + head:
+					w.Header().Set("X-Total-Count", "1")
+					json.NewEncoder(w).Encode([]map[string]any{{
+						"id": 1, "context": "CI / check (pull_request)", "status": "failure",
+						"description": "Cancelled", "creator": nil, "target_url": "/owner/name/actions/runs/3/jobs/0",
+					}})
+				case "actions/runs":
+					fmt.Fprintf(w, `{"workflow_runs":[{"id":41,"index_in_repo":3,"commit_sha":%q,"prettyref":"#7"}]}`, head)
+				case "actions/runs/41/jobs":
+					json.NewEncoder(w).Encode([]map[string]any{{
+						"id": 1, "run_id": 41, "attempt": attempt, "name": "check", "task_id": 1, "status": "cancelled",
+					}})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(server.Close)
+			cfg, _ := load(t, strings.Replace(forgeFile(server.URL, "%TOKEN%"), `"test", "build"`, `"CI / check (pull_request)"`, 1))
+			raw := waited(t, cfg, `"after":0,"timeout_ms":20`)
+			var res struct {
+				Outcome string         `json:"outcome"`
+				Data    contract.Event `json:"data"`
+			}
+			if err := json.Unmarshal([]byte(raw), &res); err != nil || res.Outcome != string(contract.OK) {
+				t.Fatalf("raw=%s err=%v", raw, err)
+			}
+			if attempt == 1 {
+				if res.Data.Event != contract.EventCompleted || res.Data.RunID != 41 || res.Data.Attempt != 1 {
+					t.Fatalf("attempt 1: got %+v", res.Data)
+				}
+			} else if res.Data.Event != contract.EventTimeout {
+				t.Fatalf("attempt 2: got %+v, want timeout", res.Data)
+			}
+		})
+	}
+}

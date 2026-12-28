@@ -1,6 +1,7 @@
 // Package backend is the built-in backend that --config selects. The adapter
 // starts it as a backend program, once for each request. It answers reads from a
-// forge, and it creates, lists and claims workspaces.
+// forge, it creates, lists, claims, previews, publishes, refreshes, resolves and
+// retires workspaces, and it places and releases holds.
 package backend
 
 import (
@@ -21,7 +22,7 @@ import (
 	"github.com/mikomiel/pr-guard/internal/workspace"
 )
 
-const maxRequest = 1 << 20 // The limit of the adapter.
+const maxRequest = 1 << 20 // The limit of the adapter, also for a reply.
 
 type request struct {
 	Version   int                `json:"version"`
@@ -41,19 +42,39 @@ var (
 		contract.PublishRequirements: pullRead(requirements),
 		contract.WorkflowStatus:      pullRead(workflowStatus),
 		contract.CIStatus:            pullRead(ciStatus),
+		contract.WaitEvent:           waitEvent,
 	}
 	// The MCP server offers a workspace tool only for an operation in this map.
 	workspaces = map[contract.Operation]handler{
 		contract.OpPrepare: prepare,
 		contract.OpClaim:   claim,
 		contract.OpRelease: release,
+		contract.OpPreview: preview,
+		contract.OpPublish: publication,
+		contract.OpRefresh: refresh,
+		contract.OpResolve: resolve,
+		contract.OpRetire:  retire,
+		// Refused without forge.hold_label.
+		contract.OpHold:        placeHold,
+		contract.OpReleaseHold: releaseHold,
 	}
 )
 
 var errRequest = errors.New("cannot read the request")
 
-// Workspace returns the implemented workspace operations.
-func Workspace() []contract.Operation { return slices.Sorted(maps.Keys(workspaces)) }
+// The workspace operations that push, and resolve, which ends a refresh. They need a
+// choice about the secret scan.
+var pushes = []contract.Operation{contract.OpPublish, contract.OpRefresh, contract.OpResolve}
+
+// Workspace returns the workspace operations that the MCP server offers with
+// cfg, which is nil if the file cannot be used. Those that push are left out
+// while no repository has a secret_scan.
+func Workspace(cfg *config.Config) []contract.Operation {
+	choice := cfg != nil && slices.ContainsFunc(cfg.Repositories, func(r config.Repository) bool { return r.SecretScan != "" })
+	return slices.DeleteFunc(slices.Sorted(maps.Keys(workspaces)), func(op contract.Operation) bool {
+		return !choice && slices.Contains(pushes, op)
+	})
+}
 
 // CheckConfig accepts the absolute path of a regular file. Each backend process
 // reads the file with config.Load.
@@ -83,10 +104,19 @@ func Serve(cfg *config.Config, in io.Reader, out io.Writer, watch func() (contex
 	if handle == nil && (cfg == nil || cfg.Forge == nil || forge.CanWrite(cfg.Forge.Kind)) {
 		handle = workspaces[req.Operation]
 	}
+	// Every operation that is not a read has one budget. preview has a shorter one.
+	if reads[req.Operation] == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, config.WriteLimit)
+		defer cancel()
+	}
 	if cfg != nil && req.Version == contract.Version && handle != nil {
 		if res, err = handle(ctx, cfg, req); err != nil {
 			return err
 		}
+	}
+	if reads[req.Operation] != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return ctx.Err()
 	}
 	res.Version = req.Version
 	if json.NewEncoder(out).Encode(res) != nil {
@@ -112,7 +142,7 @@ func lanes(_ context.Context, cfg *config.Config, req request) (contract.Respons
 		if cfg.Principal == "" { // An empty list would hide its workspaces.
 			return refuse("lanes needs principal"), nil
 		}
-		all, err := workspace.Lanes(cfg.StateDir, cfg.WorkspaceDir, cfg.Principal, req.Session)
+		all, err := workspace.LanesIn(cfg.StateDir, workspaceRoots(cfg), cfg.Principal, req.Session)
 		if err != nil {
 			return refuse(err.Error()), nil
 		}

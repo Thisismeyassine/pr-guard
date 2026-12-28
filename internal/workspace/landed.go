@@ -21,7 +21,7 @@ const (
 	// branch, so there is no work that could have landed.
 	NoOwnCommits
 	Ancestor   // The commit is in the history of the target tip.
-	SameResult // The target tip has the same result for every changed path.
+	SameResult // The target tip has the same result for every path that the work changed.
 )
 
 // Landed is true only for work that is proven to be in the target branch.
@@ -62,14 +62,7 @@ func ProveLanded(ctx context.Context, run *gitcmd.Runner, dir string, c Commits)
 		}
 	}
 
-	ancestor := func(old, tip string) (bool, error) {
-		_, err := git("", "merge-base", "--is-ancestor", old, tip)
-		// Not errors.As: a refusal of the clone can wrap an exit status 1.
-		if exit, ok := err.(*gitcmd.ExitError); ok && exit.Code == 1 {
-			return false, nil
-		}
-		return err == nil, err
-	}
+	ancestor := func(old, tip string) (bool, error) { return IsAncestor(ctx, run, dir, old, tip) }
 	landed, err := ancestor(c.Head, c.Target)
 	if err != nil {
 		return Unknown, err
@@ -118,6 +111,19 @@ func ProveLanded(ctx context.Context, run *gitcmd.Runner, dir string, c Commits)
 	if err != nil {
 		return Unknown, err
 	}
+	// Also a commit before the last one can hold work: a path that it changed and a
+	// later one put back. The target can lack it, and nothing else says so. For a
+	// merge, these are only the paths that differ from every parent.
+	out, err = git("", "log", "-z", "--format=", "-c", "--name-only", "--no-renames",
+		"--ignore-submodules=none", c.Head, "^"+c.Target)
+	if err != nil {
+		return Unknown, err
+	}
+	for path := range strings.SplitSeq(out, "\x00") {
+		if _, ok := changed[path]; path != "" && !ok {
+			return NotLanded, nil
+		}
+	}
 	// The directories that the work added files to.
 	filled := map[string]bool{}
 	for path, status := range changed {
@@ -138,6 +144,16 @@ func ProveLanded(ctx context.Context, run *gitcmd.Runner, dir string, c Commits)
 		}
 	}
 	return SameResult, nil
+}
+
+// IsAncestor reports whether the history of tip has old, in the clone in dir.
+func IsAncestor(ctx context.Context, run *gitcmd.Runner, dir, old, tip string) (bool, error) {
+	_, err := run.Run(ctx, gitcmd.Command{Repo: gitcmd.Repo{Dir: dir}, Args: []string{"merge-base", "--is-ancestor", old, tip}})
+	// Not errors.As: a refusal of the clone can wrap an exit status 1.
+	if exit, ok := err.(*gitcmd.ExitError); ok && exit.Code == 1 {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // parents yields every directory above a path of a tree.

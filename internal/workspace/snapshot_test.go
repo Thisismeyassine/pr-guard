@@ -115,7 +115,7 @@ func list(s State) string {
 }
 
 func TestChanges(t *testing.T) {
-	odd := "-x \"q\"\nline"
+	odd := "-x \"q\" line"
 	for name, test := range map[string]struct {
 		change func(*fixture)
 		want   string
@@ -217,6 +217,10 @@ func TestSnapshotFollowsState(t *testing.T) {
 		{"content", "absent", func() { f.write("a", "new\n") }},
 		{"other content", "absent", func() { f.write("a", "newer\n") }},
 		{"staged", "absent", func() { f.run("add", "a") }},
+		{"untracked", "absent", func() { f.write("n", "n\n") }},
+		{"other untracked content", "absent", func() { f.write("n", "m\n") }},
+		{"staged and on disk", "absent", func() { f.write("a", "disk\n") }},
+		{"only the index", "absent", func() { f.write("a", "other\n"); f.run("add", "a"); f.write("a", "disk\n") }},
 		{"commit", "absent", func() { f.run("commit", "--quiet", "-m", "next") }},
 		{"same files, other commit", "absent", func() { f.run("commit", "--quiet", "--allow-empty", "-m", "empty") }},
 	} {
@@ -247,9 +251,7 @@ func TestRefused(t *testing.T) {
 		change func(*fixture)
 		want   string
 	}{
-		"nested repository":  {func(f *fixture) { f.run("init", "--quiet", "--template=", "n") }, "nested"},
-		"nested in tracked":  {func(f *fixture) { f.write("d/.git/x", "x") }, "nested"},
-		"own repository":     {func(f *fixture) { f.remove(".git"); f.write(".git/x", "x") }, "nested"},
+		"own repository":     {func(f *fixture) { f.remove(".git"); f.write(".git/x", "x") }, "was replaced"},
 		"submodule content":  {func(f *fixture) { submodule(f); f.write("sub/x", "x") }, "submodules with content"},
 		"submodule checkout": {func(f *fixture) { submodule(f); f.run("init", "--quiet", "--template=", "sub") }, "submodule has a repository"},
 		"submodule removed":  {func(f *fixture) { submodule(f); f.remove("sub") }, "changes to submodules"},
@@ -293,6 +295,9 @@ func TestRefused(t *testing.T) {
 				f.t.Skip("the disk refuses the name")
 			}
 		}, "UTF-8"},
+		"control":              {func(f *fixture) { f.write("a\nb", "x") }, "control or invisible"},
+		"control esc":          {func(f *fixture) { f.write("a\x1bb", "x") }, "control or invisible"},
+		"bidi":                 {func(f *fixture) { f.write("a\u202Eb", "x") }, "control or invisible"},
 		"pipe":                 {func(f *fixture) { f.remove("a"); f.do(syscall.Mkfifo(f.path("a"), 0600)) }, "not a file"},
 		"unreadable":           {func(f *fixture) { unreadable(f, "a") }, "cannot read"},
 		"unreadable directory": {func(f *fixture) { f.write("new/x", "x"); unreadable(f, "new") }, "cannot read the directory"},
@@ -438,6 +443,62 @@ func TestSameChangeInBothPasses(t *testing.T) {
 	}
 }
 
+// The files of a nested repository are changes like others. What is in its
+// ".git" is one change, and every file of it is part of the snapshot.
+func TestNested(t *testing.T) {
+	f := newFixture(t)
+	f.run("init", "--quiet", "--template=", "n")
+	f.write("n/x", "x")
+	f.write("n/.git/y/.git", "inner")
+	first, err := f.take("absent")
+	f.do(err)
+	if got := list(first); got != "??n/.git|??n/x" {
+		t.Errorf("changes: %q", got)
+	}
+	if !slices.Equal(first.Nested, []string{"n/.git"}) || first.Hidden["n/.git/HEAD"].Mode == "" ||
+		first.Hidden["n/.git/y/.git"].Mode == "" || len(first.Files) != 1 {
+		t.Error(first.Nested, first.Hidden, first.Files)
+	}
+	f.write("n/.git/description", "another")
+	second, err := f.take("absent")
+	f.do(err)
+	if second.Snapshot == first.Snapshot {
+		t.Error("a hidden file is not in the snapshot")
+	}
+	// Git reports no ignored file in it. pr-guard shows them instead of hiding them.
+	f.write(".gitignore", "*.log\nout/\n")
+	f.write("a.log", "x")
+	f.write("n/a.log", "x")
+	f.write("n/out/b", "x")
+	ignored, err := f.take("absent")
+	f.do(err)
+	if got := list(ignored); got != "??.gitignore|??n/.git|??n/a.log|??n/out/b|??n/x" {
+		t.Errorf("changes: %q", got)
+	}
+	f.write(".gitignore", "n/\n")
+	ignored, err = f.take("absent")
+	f.do(err)
+	if got := list(ignored); got != "??.gitignore|??a.log" || len(ignored.Nested) != 0 {
+		t.Errorf("changes: %q, %q", got, ignored.Nested)
+	}
+	f.remove(".gitignore")
+	f.remove("a.log")
+	// Also an empty one is reported, so that no removal takes it silently.
+	f.do(os.RemoveAll(f.path("n")))
+	f.do(os.MkdirAll(f.path("d/.GIT"), 0o700))
+	empty, err := f.take("absent")
+	f.do(err)
+	if got := list(empty); got != "??d/.GIT" {
+		t.Errorf("changes: %q", got)
+	}
+	f.do(os.RemoveAll(f.path("d/.GIT")))
+	without, err := f.take("absent")
+	f.do(err)
+	if without.Snapshot == empty.Snapshot {
+		t.Error("an empty one is not in the snapshot")
+	}
+}
+
 func TestLimits(t *testing.T) {
 	f := newFixture(t)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -446,7 +507,7 @@ func TestLimits(t *testing.T) {
 	f.do(err)
 	defer root.Close()
 	r := &reader{ctx: ctx, root: root}
-	if _, err := r.walk(nil, nil); !errors.Is(err, context.Canceled) {
+	if _, _, err := r.walk(nil, nil); !errors.Is(err, context.Canceled) {
 		t.Errorf("walk: %v", err)
 	}
 	if _, err := (stoppable{ctx, strings.NewReader("x")}).Read(make([]byte, 1)); !errors.Is(err, context.Canceled) {

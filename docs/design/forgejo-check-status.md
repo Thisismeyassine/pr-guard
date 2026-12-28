@@ -189,6 +189,62 @@ last page. Runs are listed newest first by `id`. A rerun does not move its run.
   and its reviews. `read:issue`, `read:user` or `read:misc` alone got 403. Without a
   token a private repository answers 404.
 
+### From a status to a job, on 17.0.5
+
+Seen on one more Forgejo 17.0.5 in use, with `GET` requests only, and in the
+[source](https://codeberg.org/forgejo/forgejo/src/tag/v17.0.5/services/actions/commit_status.go).
+
+- `target_url` of an Actions entry is `/<owner>/<repo>/actions/runs/<n>/jobs/<i>`.
+  `n` is `index_in_repo` of the run, not its `id`. `i` counts from 0 in the jobs of the
+  run, ordered by `id`, which is the order of `actions/runs/{id}/jobs`. It has no
+  attempt.
+- `actions/runs?run_number=<n>` finds the run. On that server, the request answered 404
+  without `page`.
+- The name ends with `/ <job name> (<event>)`, where `<event>` is `pull_request_target`
+  or `pull_request`. It is not the field `event` of the run, which says `pull_request`
+  for both. The name of the workflow is before that. Without one, the source gives a name
+  that starts with `/ `.
+- `commit_sha` of a pull request run is the head. For a `pull_request_target` run that
+  a closing started, it was another commit there. `prettyref` is `#<number>`. The next
+  section has a second measurement.
+- `attempt` belongs to a job. A rerun keeps the run, the job `id` and the
+  `target_url`, and adds new entries. In one run, rerun jobs had attempt 2 and the
+  others attempt 1.
+- A new run adds no entry if the newest one of the name already has the same state and
+  description. That entry still points to the earlier run.
+- `actions/jobs/{id}/logs` answers 200 with `text/plain`, and `?attempt=n` gives an
+  earlier attempt. A running job gives the lines written so far. An unknown job, an
+  unknown attempt and most jobs without a task answer 404 with JSON.
+- The log endpoint sends `Accept-Ranges: bytes`. A range, also `bytes=-n` for the end,
+  answers 206, and a range after the end answers 416.
+- Logs of several hundred KB are normal, so a limit of 64 KB would leave many out.
+
+A part of a log is not safe to show: a private key block that begins before the part
+has nothing that shows it is a key. So pr-guard reads the whole log or none of it.
+
+### Runs of open, close, reopen and merge, on 17.0.5
+
+Measured on 2026-12-27 on a new server without a runner, and read in the
+[source](https://codeberg.org/forgejo/forgejo/src/tag/v17.0.5/services/actions/notifier_helper.go).
+One workflow listened for `pull_request`, another one for `pull_request_target`.
+
+| Action | `commit_sha`, both triggers | `prettyref` |
+| --- | --- | --- |
+| `opened`, `synchronized`, `closed`, `reopened` | head | `#<number>` |
+| `closed` by a squash merge | commit of the merge | that commit, not `#<number>` |
+
+- `event` was `pull_request` for both. Only `trigger_event` tells them apart.
+- `commit_sha` is the commit that Forgejo reads from the ref when it makes the run. The
+  result goes to `pull_request.head.sha` in `event_payload`. The two can differ, as for
+  a merge.
+- `actions/runs` honours `run_number`, `head_sha`, `workflow_id`, `event`, `ref` and
+  `status`. A value without a match gives an empty list. `ref` is the full name, so
+  `refs/pull/<number>/head`. `#<number>` gives nothing. `event=pull_request_target`
+  gives nothing either, and `event=pull_request` left out the run of a push, which only
+  `event=pull_request_sync` gave.
+- After a reopen that skipped the job again, no entry was added. The newest one still
+  pointed to the run of the closing.
+
 ### Reviews
 
 - A push sets `stale` on earlier reviews. The push does not set `dismissed`.
@@ -235,8 +291,9 @@ For later rules:
 - Forgejo behind HTTPS or a proxy, another database, or changed page settings.
 - Runners in containers, other runner versions, job timeouts and abandoned jobs.
 - Events other than `pull_request`, matrix jobs, reusable workflows, `concurrency`.
-- Merged pull requests. Approving a blocked run. Rerun of a `closed` run.
-- Whether logs hide secrets. Log size limits and log removal by age.
+- Merges other than a squash merge. Approving a blocked run. Rerun of a `closed` run.
+- Whether logs hide secrets. The largest possible log and log removal by age.
+- Target URLs behind a subpath, matrix jobs and reusable workflows.
 - More than 122 entries on a commit, or more than 54 runs.
 - The combined status with three or more different states, beyond one case.
 - Scopes of fine-grained access to single repositories.

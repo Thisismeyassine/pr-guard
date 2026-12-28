@@ -14,17 +14,20 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// The adapter accepts the workspace replies of the built-in backend, and the
-// end of a connection releases its leases.
-func TestBuiltInWorkspaces(t *testing.T) {
-	root := t.TempDir()
-	git := func(args ...string) {
+// bareRepository makes the repository owner/name below a new directory. It
+// returns the directory, a server of Git for it and the tip of the main branch.
+func bareRepository(t *testing.T) (root string, server *cgi.Handler, tip string) {
+	t.Helper()
+	root = t.TempDir()
+	git := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command("git", append([]string{"-c", "user.name=Example", "-c", "user.email=example@example.com"}, args...)...)
 		cmd.Dir = root
-		if out, err := cmd.CombinedOutput(); err != nil {
+		out, err := cmd.CombinedOutput()
+		if err != nil {
 			t.Fatal(err, string(out))
 		}
+		return strings.TrimSpace(string(out))
 	}
 	git("init", "--quiet", "--initial-branch=main", "seed")
 	git("-C", "seed", "commit", "--quiet", "--allow-empty", "-m", "base")
@@ -33,18 +36,34 @@ func TestBuiltInWorkspaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := forgeConfig(t, "", (&cgi.Handler{Path: bin, Args: []string{"http-backend"},
-		Env: []string{"GIT_PROJECT_ROOT=" + root, "GIT_HTTP_EXPORT_ALL=1", "GIT_CONFIG_NOSYSTEM=1"}}).ServeHTTP)
+	return root, &cgi.Handler{Path: bin, Args: []string{"http-backend"},
+		Env: []string{"GIT_PROJECT_ROOT=" + root, "GIT_HTTP_EXPORT_ALL=1", "GIT_CONFIG_NOSYSTEM=1"}}, git("-C", "seed", "rev-parse", "HEAD")
+}
+
+// workspaceConfig writes a configuration that can make workspaces of one
+// repository. It returns the directory of the test, the file, the content of the
+// file without the keys of the top level, and those keys.
+func workspaceConfig(t *testing.T) (root, path string, raw []byte, top string) {
+	t.Helper()
+	root, repositories, _ := bareRepository(t)
+	path = forgeConfig(t, "", repositories.ServeHTTP)
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Keys of the top level come before the first table.
-	top := "version = 1\nprincipal = \"agent\"\nstate_dir = \"" + filepath.Join(root, "state") +
+	top = "version = 1\nprincipal = \"agent\"\nstate_dir = \"" + filepath.Join(root, "state") +
 		"\"\nworkspace_dir = \"" + filepath.Join(root, "work") + "\"\n"
 	if err := os.WriteFile(path, append([]byte(top), raw[len("version = 1\n"):]...), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return root, path, raw, top
+}
+
+// The adapter accepts the workspace replies of the built-in backend, and the
+// end of a connection releases its leases.
+func TestBuiltInWorkspaces(t *testing.T) {
+	_, path, raw, top := workspaceConfig(t)
 
 	connect := func() (*mcp.ClientSession, func(string, map[string]any) map[string]any) {
 		cmd := exec.CommandContext(t.Context(), os.Args[0], "mcp", "--config", path)
@@ -78,6 +97,9 @@ func TestBuiltInWorkspaces(t *testing.T) {
 	}
 	if got := call("claim", map[string]any{"handle": handle}); got["taken_over"] != true {
 		t.Errorf("claim: %v", got)
+	}
+	if got := call("preview", map[string]any{"handle": handle}); got["tip"] != "absent" || len(got["changes"].([]any)) != 0 {
+		t.Errorf("preview: %v", got)
 	}
 
 	// Without a principal, an empty list would hide the workspaces.

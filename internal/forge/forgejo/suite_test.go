@@ -1,6 +1,7 @@
 package forgejo
 
 import (
+	"cmp"
 	"encoding/json/v2"
 	"fmt"
 	"io"
@@ -30,6 +31,16 @@ var states = map[string][2]string{
 	contract.ConclusionSkipped:  {"skipped", ""},
 }
 
+// reviewWords is how Forgejo says each state of a review.
+var reviewWords = map[string]string{
+	forge.ReviewApproved:         "APPROVED",
+	forge.ReviewComment:          "COMMENT",
+	forge.ReviewChangesRequested: "REQUEST_CHANGES",
+	forge.ReviewRequested:        "REQUEST_REVIEW",
+	forgetest.NotSubmitted:       "PENDING",
+	forgetest.UnknownState:       "LATER",
+}
+
 func suiteReader(t *testing.T, c forgetest.Case) (forge.Reader, forgetest.Server) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if c.Stall != nil {
@@ -41,6 +52,21 @@ func suiteReader(t *testing.T, c forgetest.Case) (forge.Reader, forgetest.Server
 			fault = forgetest.ServerError
 		}
 		code := map[forgetest.Fault]int{forgetest.Missing: 404, forgetest.Denied: 403, forgetest.ServerError: 500}[fault]
+		// paged is the page of a list that the driver reads in pages.
+		paged := func(all []string) {
+			total, from := len(all), 2*(page-1)
+			switch {
+			case page > 1 && fault == forgetest.MissingPage:
+				from = total
+			case page > 1 && fault == forgetest.RepeatedPage:
+				from = 0
+			case page > 1 && fault == forgetest.MovingTotal:
+				total = min(2*page, total)
+			}
+			w.Header().Set("X-Total-Count", strconv.Itoa(total))
+			io.WriteString(w, "["+strings.Join(all[min(from, len(all)):min(from+2, len(all))], ",")+"]")
+		}
+		ref, isRef := strings.CutPrefix(r.URL.Path, "/api/v1/repos/o/r/git/refs/")
 		switch {
 		case code != 0:
 			w.WriteHeader(code)
@@ -53,28 +79,50 @@ func suiteReader(t *testing.T, c forgetest.Case) (forge.Reader, forgetest.Server
 			w.Header().Set("X-Total-Count", "0")
 			io.WriteString(w, "null")
 		case r.URL.Path == "/api/v1/repos/o/r/pulls/7":
-			io.WriteString(w, `{"number":7,"state":"open","merged":false,"draft":true,"head":{"sha":"`+forgetest.Commit+`"},"base":{"ref":"main"}}`)
+			state := cmp.Or(c.State, contract.StateOpen)
+			if state == contract.StateMerged {
+				state = contract.StateClosed
+			}
+			fmt.Fprintf(w, `{"number":7,"state":"%s","merged":%t,"draft":%t,"head":{"sha":"%s"},"base":{"ref":"main"}}`,
+				state, c.State == contract.StateMerged, !c.Ready, forgetest.Commit)
+		case isRef:
+			fmt.Fprintf(w, `[{"ref":"refs/%s","object":{"sha":"%s"}}]`, ref, forgetest.Commit)
+		case r.URL.Path == "/api/v1/repos/o/r/pulls":
+			var list []string
+			for _, p := range c.Pulls {
+				state, tip := p.State, forgetest.Commit
+				if state != contract.StateOpen {
+					state, tip = contract.StateClosed, strings.Repeat("f", 40)
+				}
+				list = append(list, fmt.Sprintf(`{"number":%d,"state":"%s","merged":%t,"draft":%t,"title":"%s","body":"%s",`+
+					`"head":{"label":"topic","ref":"topic","sha":"%s","repo":{"full_name":"o/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}`,
+					p.Number, state, p.State == contract.StateMerged, p.Draft, p.Title, p.Body, tip))
+			}
+			paged(list)
+		case r.URL.Path == "/api/v1/repos/o/r/pulls/7/reviews":
+			var list []string
+			for i, review := range c.Reviews {
+				body, _ := json.Marshal(review.Body)
+				user := "null"
+				if review.Author != 0 {
+					user = fmt.Sprintf(`{"id":%d}`, review.Author)
+				}
+				list = append(list, fmt.Sprintf(`{"id":%d,"state":"%s","commit_id":"%s","dismissed":%t,"body":%s,"comments_count":%d,"user":%s}`,
+					i+1, reviewWords[review.State], review.Commit, review.Dismissed, body, review.LineComments, user))
+			}
+			// The driver reads pages of reviews like other lists.
+			paged(list)
 		case r.URL.Path != "/api/v1/repos/o/r/statuses/"+forgetest.Commit:
 			w.WriteHeader(http.StatusNotFound)
 		default:
-			total, from := len(c.Entries), 2*(page-1)
-			switch {
-			case page > 1 && fault == forgetest.MissingPage:
-				from = total
-			case page > 1 && fault == forgetest.RepeatedPage:
-				from = 0
-			case page > 1 && fault == forgetest.MovingTotal:
-				total = min(2*page, total)
-			}
 			var list []string
-			for i := from; i < min(from+2, len(c.Entries)); i++ {
-				e, _ := json.Marshal(c.Entries[i].Name)
-				state := states[c.Entries[i].Conclusion]
+			for i, entry := range c.Entries {
+				name, _ := json.Marshal(entry.Name)
+				state := states[entry.Conclusion]
 				list = append(list, fmt.Sprintf(`{"id":%d,"context":%s,"status":"%s","description":"%s","target_url":"","creator":null}`,
-					i+1, e, state[0], state[1]))
+					i+1, name, state[0], state[1]))
 			}
-			w.Header().Set("X-Total-Count", strconv.Itoa(total))
-			io.WriteString(w, "["+strings.Join(list, ",")+"]")
+			paged(list)
 		}
 	}))
 	t.Cleanup(server.Close)
@@ -82,7 +130,10 @@ func suiteReader(t *testing.T, c forgetest.Case) (forge.Reader, forgetest.Server
 	if err != nil {
 		t.Fatal(err)
 	}
-	return client, forgetest.Server{Address: server.URL}
+	// The reviews come with one request, and their line comments as a count. The
+	// pull requests come in pages.
+	whole := len(c.Pulls) == 0 && (c.Fault != forgetest.MissingPage || len(c.Reviews) <= 2)
+	return client, forgetest.Server{Address: server.URL, Whole: whole}
 }
 
 func suiteWriter(t *testing.T, c forgetest.Case) (forge.Writer, forgetest.Server) {
@@ -97,8 +148,18 @@ func suiteWriter(t *testing.T, c forgetest.Case) (forge.Writer, forgetest.Server
 		return "[" + strings.Join(rows, ",") + "]"
 	}
 	f.set = set()
+	var comments []string // under f.mu
 	if c.Fault != forgetest.Unreadable {
 		f.change = func(method, path string, body []byte) {
+			if path == "issues/7/comments" {
+				var in struct {
+					Body string `json:"body"`
+				}
+				if err := json.Unmarshal(body, &in); err != nil {
+					t.Error(err)
+				}
+				comments = append(comments, in.Body)
+			}
 			if !strings.HasPrefix(path, "issues/7/labels") {
 				return
 			}
@@ -124,6 +185,17 @@ func suiteWriter(t *testing.T, c forgetest.Case) (forge.Writer, forgetest.Server
 	client := serve(t, func(rw http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/pulls/") && !strings.HasSuffix(r.URL.Path, "/repos/o/r/pulls/7") {
 			rw.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/repos/o/r/issues/comments/9") {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if len(comments) == 0 {
+				rw.WriteHeader(http.StatusNotFound)
+				return
+			}
+			text, _ := json.Marshal(comments[len(comments)-1])
+			fmt.Fprintf(rw, `{"id":9,"body":%s}`, text)
 			return
 		}
 		if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/repos/o/r/labels") {
@@ -176,5 +248,10 @@ func suiteWriter(t *testing.T, c forgetest.Case) (forge.Writer, forgetest.Server
 				list = append(list, names[id-1])
 			}
 			return list
+		},
+		Comments: func() []string {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return slices.Clone(comments)
 		}}
 }

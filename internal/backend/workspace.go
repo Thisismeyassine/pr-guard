@@ -22,9 +22,12 @@ var diagnostics io.Writer = os.Stderr
 
 // refuse tells the operator why, in words that must hold no value.
 func refuse(cause string) contract.Response {
-	fmt.Fprintln(diagnostics, "pr-guard: backend:", cause)
+	tell(cause)
 	return unavailable
 }
+
+// tell writes one line for the operator, which must hold no value.
+func tell(cause string) { fmt.Fprintln(diagnostics, "pr-guard: backend:", cause) }
 
 // answer maps a result of the workspace package to the contract.
 func answer(data contract.Payload, err error) contract.Response {
@@ -48,7 +51,7 @@ func answer(data contract.Payload, err error) contract.Response {
 		return refused(contract.StaleRevision, "base")
 	case errors.Is(err, workspace.ErrLimit):
 		return refused(contract.RequirementsNotMet, "", contract.ProblemEntry{Field: "repository",
-			Message: "The repository has as many workspaces as max_workspaces allows. Ask the operator."})
+			Message: "The repository has as many workspaces as max_workspaces allows. Retire a workspace that is no longer needed, or ask the operator."})
 	case errors.Is(err, workspace.ErrUnknown):
 		return refused(contract.UnknownWorkspace, "")
 	case errors.Is(err, workspace.ErrHeld):
@@ -59,6 +62,23 @@ func answer(data contract.Payload, err error) contract.Response {
 	return refuse(err.Error()) // The errors of workspace hold nothing private.
 }
 
+// newGit finds git. Its errors hold no path.
+func newGit() (*gitcmd.Runner, error) {
+	path, err := exec.LookPath("git")
+	if err != nil {
+		return nil, errors.New("cannot find git")
+	}
+	git, err := gitcmd.New(path)
+	if err != nil {
+		return nil, errors.New("cannot run git")
+	}
+	return git, nil
+}
+
+func workspaceRoots(cfg *config.Config) workspace.Roots {
+	return workspace.Roots{Default: cfg.WorkspaceDir, Repos: cfg.WorkspaceDirs()}
+}
+
 func prepare(ctx context.Context, cfg *config.Config, req request) (contract.Response, error) {
 	var args struct {
 		Repository string `json:"repository"`
@@ -67,7 +87,7 @@ func prepare(ctx context.Context, cfg *config.Config, req request) (contract.Res
 	if jsonv2.Unmarshal(req.Arguments, &args) != nil {
 		return contract.Response{}, errRequest
 	}
-	if cfg.Forge == nil || cfg.StateDir == "" || cfg.WorkspaceDir == "" || cfg.Principal == "" {
+	if cfg.Forge == nil || cfg.StateDir == "" || !cfg.HasWorkspaceDir() || cfg.Principal == "" {
 		return refuse("prepare needs [forge], state_dir, workspace_dir and principal"), nil
 	}
 	if req.Session == "" {
@@ -80,20 +100,20 @@ func prepare(ctx context.Context, cfg *config.Config, req request) (contract.Res
 	if refusal != nil {
 		return *refusal, nil
 	}
-	path, err := exec.LookPath("git")
-	if err != nil {
-		return refuse("cannot find git"), nil
+	workDir := cfg.WorkspaceDirFor(repository.Alias)
+	if workDir == "" {
+		return refuse("prepare needs [forge], state_dir, workspace_dir and principal"), nil
 	}
-	git, err := gitcmd.New(path)
+	git, err := newGit()
 	if err != nil {
-		return refuse("cannot run git"), nil
+		return refuse(err.Error()), nil
 	}
 	token, err := secret.Read(ctx, cfg.Forge.Token)
 	if err != nil {
 		return refuse("cannot read the token"), nil
 	}
 	setup := workspace.Setup{
-		StateDir: cfg.StateDir, WorkspaceDir: cfg.WorkspaceDir, Principal: cfg.Principal,
+		StateDir: cfg.StateDir, WorkspaceDir: workDir, Principal: cfg.Principal,
 		MaxWorkspaces: repository.MaxWorkspaces,
 		Remote: workspace.Remote{Alias: repository.Alias, URL: workspace.CloneURL(cfg.Forge.URL, repository.Repository),
 			Branch: repository.TargetBranch, Token: token},
@@ -101,7 +121,7 @@ func prepare(ctx context.Context, cfg *config.Config, req request) (contract.Res
 	return answer(workspace.Create(ctx, git, setup, req.Session, args.Base)), nil
 }
 
-func claim(_ context.Context, cfg *config.Config, req request) (contract.Response, error) {
+func claim(ctx context.Context, cfg *config.Config, req request) (contract.Response, error) {
 	var args struct {
 		Handle string `json:"handle"`
 	}
@@ -111,7 +131,11 @@ func claim(_ context.Context, cfg *config.Config, req request) (contract.Respons
 	if cfg.StateDir == "" || cfg.Principal == "" {
 		return refuse("claim needs state_dir and principal"), nil
 	}
-	return answer(workspace.Claim(cfg.StateDir, cfg.Principal, req.Session, args.Handle)), nil
+	claimed, err := workspace.Claim(cfg.StateDir, cfg.Principal, req.Session, args.Handle)
+	if err == nil && claimed.Unresolved && settleClaimed(ctx, cfg, req.Session, args.Handle) {
+		claimed.Unresolved = false
+	}
+	return answer(claimed, err), nil
 }
 
 // release has no data and is not a tool: the adapter sends it.

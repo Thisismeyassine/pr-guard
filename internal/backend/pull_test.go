@@ -4,7 +4,9 @@ package backend
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +20,9 @@ import (
 
 	"github.com/mikomiel/pr-guard/internal/config"
 	"github.com/mikomiel/pr-guard/internal/contract"
+	"github.com/mikomiel/pr-guard/internal/forge"
+	"github.com/mikomiel/pr-guard/internal/hold"
+	"github.com/mikomiel/pr-guard/internal/secret"
 )
 
 const (
@@ -394,4 +399,506 @@ func TestFindingsAbsent(t *testing.T) {
 			t.Errorf("%s: %+v", name, got)
 		}
 	}
+}
+
+// nextForge answers a pull request, its reviews and the entries of its head.
+func nextForge(t *testing.T, pulls string, reviews, statuses reply) *config.Config {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		answer := reply{200, pulls}
+		switch r.URL.Path {
+		case "/api/v1/repos/owner/name/pulls/7":
+		case "/api/v1/repos/owner/name/git/refs/pull/7/head":
+			answer = reply{200, `[{"ref":"refs/pull/7/head","object":{"sha":"` + head + `"}}]`}
+		case "/api/v1/repos/owner/name/pulls/7/reviews":
+			answer = reviews
+			w.Header().Set("X-Total-Count", strconv.Itoa(strings.Count(reviews.body, `"commit_id"`)))
+		case "/api/v1/repos/owner/name/statuses/" + head:
+			if statuses.code == 0 {
+				t.Error("the statuses are read")
+				statuses.code = http.StatusTeapot
+			}
+			answer = statuses
+			w.Header().Set("X-Total-Count", "2")
+		default:
+			answer = reply{http.StatusTeapot, marker}
+		}
+		w.WriteHeader(answer.code)
+		io.WriteString(w, answer.body)
+	}))
+	t.Cleanup(server.Close)
+	cfg, _ := load(t, forgeFile(server.URL, "%TOKEN%")+"waiting_checks = [\"other\"]\nstart_limit_seconds = 60\n")
+	return cfg
+}
+
+func TestNextStep(t *testing.T) {
+	const state = `"state":"open","draft":false`
+	open := strings.Replace(pull, `"draft":true`, `"draft":false,"mergeable":true,"updated_at":"2000-01-02T03:04:05Z"`, 1)
+	none, entries := reply{200, "[]"}, reply{200, rows}
+	review := func(state string) reply {
+		return reply{200, `[{"id":1,"state":"` + state + `","commit_id":"` + head + `","dismissed":false,"body":"","comments_count":0}]`}
+	}
+	for name, tc := range map[string]struct {
+		pull              string
+		reviews, statuses reply
+		want              string
+	}{
+		// "build" is required and has no entry since long ago.
+		"missing": {open, none, entries, state + `,"next_step":"ask_maintainer","findings":[]}}`},
+		"changes": {open, review("REQUEST_CHANGES"), entries,
+			state + `,"next_step":"address_review","findings":[{"blocking":true,"text":"A review requests changes without a text."}]}}`},
+		"requested":    {open, review("REQUEST_REVIEW"), entries, state + `,"next_step":"wait","findings":[]}}`},
+		"failed":       {open, none, reply{200, strings.Replace(rows, "success", "failure", 1)}, state + `,"next_step":"fix_checks","findings":[]}}`},
+		"waiting name": {open, none, reply{200, strings.Replace(rows, "failure", "pending", 1)}, state + `,"next_step":"wait","findings":[]}}`},
+		"draft":        {pull, none, reply{}, `"state":"open","draft":true,"findings":[]}}`},
+		"no statuses":  {open, none, reply{500, marker}, state + `,"findings":[]}}`},
+		"part of them": {open, none, reply{200, "[]"}, state + `,"findings":[]}}`},
+		"no reviews":   {open, reply{500, marker}, entries, state + `}}`},
+		// The answer is fixed, so the statuses are not read.
+		"closed": {strings.Replace(open, `"open"`, `"closed"`, 1), none, reply{}, `"state":"closed","draft":false,"findings":[]}}`},
+	} {
+		cfg := nextForge(t, tc.pull, tc.reviews, tc.statuses)
+		if got := ask(t, cfg, "workflow_status", `{"pull_request":7}`); got != revision+tc.want {
+			t.Errorf("%s: %s", name, got)
+		}
+	}
+}
+
+// A required check that has an entry and whose job did not start in time asks
+// the maintainer. A wait until settled then ends.
+func TestNextStepQueued(t *testing.T) {
+	shortPolls(t, time.Millisecond)
+	const state = revision + `"state":"open","draft":false`
+	for name, tc := range map[string]struct {
+		job  string // the status of the job
+		code int    // the answer of the run list
+		step string
+	}{
+		"waiting":  {"waiting", 200, `,"next_step":"ask_maintainer"`},
+		"blocked":  {"blocked", 200, `,"next_step":"ask_maintainer"`},
+		"running":  {"running", 200, `,"next_step":"wait"`},
+		"no run":   {"waiting", 404, `,"next_step":"wait"`},
+		"not read": {"waiting", 502, ``},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch strings.TrimPrefix(r.URL.Path, "/api/v1/repos/owner/name/") {
+			case "pulls/7":
+				io.WriteString(w, strings.Replace(pull, `"draft":true`, `"draft":false,"mergeable":true,"updated_at":"2000-01-02T03:04:05Z"`, 1))
+			case "git/refs/pull/7/head":
+				io.WriteString(w, `[{"ref":"refs/pull/7/head","object":{"sha":"`+head+`"}}]`)
+			case "pulls/7/reviews":
+				w.Header().Set("X-Total-Count", "0")
+				io.WriteString(w, "[]")
+			case "statuses/" + head:
+				w.Header().Set("X-Total-Count", "1")
+				io.WriteString(w, `[{"id":1,"context":"CI / test (pull_request)","status":"pending","description":"",`+
+					`"target_url":"/owner/name/actions/runs/3/jobs/0","creator":null}]`)
+			case "actions/runs":
+				w.WriteHeader(tc.code)
+				io.WriteString(w, `{"workflow_runs":[{"id":41,"index_in_repo":3,"commit_sha":"`+head+`","prettyref":"#7"}]}`)
+			case "actions/runs/41/jobs":
+				io.WriteString(w, `[{"id":1,"run_id":41,"attempt":1,"name":"test","status":"`+tc.job+`"}]`)
+			default:
+				w.WriteHeader(http.StatusTeapot)
+			}
+		}))
+		t.Cleanup(server.Close)
+		cfg, _ := load(t, strings.Replace(forgeFile(server.URL, "%TOKEN%"), `"test", "build"`, `"CI / test (pull_request)"`, 1)+
+			"start_limit_seconds = 60\n")
+		if got := ask(t, cfg, "workflow_status", `{"pull_request":7}`); got != state+tc.step+`,"findings":[]}}` {
+			t.Errorf("%s: %s", name, got)
+		}
+		event := "timeout"
+		if strings.Contains(tc.step, "ask_maintainer") {
+			event = "settled"
+		}
+		if got := waited(t, cfg, `"after":0,"timeout_ms":20,"until":"settled"`); got != eventReply(head, event, 0) {
+			t.Errorf("%s: %s", name, got)
+		}
+	}
+}
+
+// Only the newest approval or change request of each reviewer on the head can
+// block.
+func TestFindingsAnswered(t *testing.T) {
+	const approved, changes, comment = forge.ReviewApproved, forge.ReviewChangesRequested, forge.ReviewComment
+	review := func(id, author int64, state string) forge.Review {
+		return forge.Review{ID: id, Author: author, State: state, Commit: head}
+	}
+	first := review(1, 1, changes)
+	dismissed := func(r forge.Review) forge.Review { r.Dismissed = true; return r }
+	old := func(r forge.Review) forge.Review { r.Commit = strings.Repeat("b", 40); return r }
+	for name, tc := range map[string]struct {
+		reviews []forge.Review
+		want    int // blocking findings
+	}{
+		"alone":                 {[]forge.Review{first}, 1},
+		"then approved":         {[]forge.Review{first, review(2, 1, approved)}, 0},
+		"newest first":          {[]forge.Review{review(2, 1, approved), first}, 0},
+		"approved before":       {[]forge.Review{review(1, 1, approved), review(2, 1, changes)}, 1},
+		"asked twice":           {[]forge.Review{first, review(2, 1, changes)}, 1},
+		"then a comment":        {[]forge.Review{first, review(2, 1, comment)}, 1},
+		"another one approved":  {[]forge.Review{first, review(2, 2, approved)}, 1},
+		"dismissed approval":    {[]forge.Review{first, dismissed(review(2, 1, approved))}, 0},
+		"dismissed on GitHub":   {[]forge.Review{first, dismissed(review(2, 1, comment))}, 0},
+		"approved another head": {[]forge.Review{first, old(review(2, 1, approved))}, 1},
+		"unknown author":        {[]forge.Review{review(1, 0, changes), review(2, 0, approved)}, 1},
+	} {
+		got := 0
+		for _, finding := range findings(tc.reviews, head, "") {
+			if finding.Blocking {
+				got++
+			}
+		}
+		if got != tc.want {
+			t.Errorf("%s: %d blocking, want %d", name, got, tc.want)
+		}
+	}
+	// Only a change request is replaced: the text of an approval stays.
+	approval := review(1, 1, approved)
+	approval.Body = "fine"
+	if got := findings([]forge.Review{approval, review(2, 1, approved)}, head, ""); len(got) != 1 {
+		t.Errorf("approval: %+v", got)
+	}
+}
+
+type stubPullReader struct {
+	reviews     []forge.Review
+	reviewsErr  error
+	statuses    []forge.Status
+	statusesErr error
+	jobErr      error
+	jobFn       func(forge.Status) (forge.Job, bool, error)
+	history     forge.History
+	historyErr  error
+	calls       []string
+}
+
+func (s *stubPullReader) Pull(context.Context, string, int64) (forge.Pull, error) {
+	panic("unused")
+}
+
+func (s *stubPullReader) Pulls(context.Context, string, string, string) ([]forge.Pull, error) {
+	panic("unused")
+}
+
+func (s *stubPullReader) Reviews(context.Context, string, int64) ([]forge.Review, error) {
+	s.calls = append(s.calls, "reviews")
+	return s.reviews, s.reviewsErr
+}
+
+func (s *stubPullReader) Statuses(context.Context, string, string) ([]forge.Status, error) {
+	s.calls = append(s.calls, "statuses")
+	return slices.Clone(s.statuses), s.statusesErr
+}
+
+func (s *stubPullReader) Jobs(context.Context, string, int64, string) func(forge.Status) (forge.Job, bool, error) {
+	return func(st forge.Status) (forge.Job, bool, error) {
+		s.calls = append(s.calls, "jobs")
+		if s.jobFn != nil {
+			return s.jobFn(st)
+		}
+		return forge.Job{}, false, s.jobErr
+	}
+}
+
+func (s *stubPullReader) Log(context.Context, string, forge.Job, int) (string, error) {
+	panic("unused")
+}
+
+func (s *stubPullReader) History(context.Context, string, int64, string) (forge.History, error) {
+	s.calls = append(s.calls, "history")
+	return s.history, s.historyErr
+}
+
+func TestNextStepQueuedStaleReviewHold(t *testing.T) {
+	stateDir := t.TempDir()
+	setup := &stubHoldSetup{}
+	if _, err := (hold.Holds{Reader: setup, Writer: setup, StateDir: stateDir, Repository: "owner/name", Label: "hold"}).Place(t.Context(), hold.Request{Owner: "agent", PullRequest: 7}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Forge: &config.Forge{HoldLabel: "hold"}, StateDir: stateDir, Principal: "agent"}
+	rev := contract.Revision{Repository: "sample", PullRequest: 7, Head: head}
+	open := forge.Pull{Number: 7, Head: head, Base: "main", State: contract.StateOpen, Conflict: forge.ConflictNone, Changed: time.Now().Add(-time.Hour)}
+	stale := []forge.Review{{ID: 1, Author: 1, State: forge.ReviewChangesRequested, Commit: strings.Repeat("b", 40)}}
+	oneReq := config.Repository{Alias: "sample", Repository: "owner/name", RequiredChecks: []string{"test"}, StartLimit: time.Minute}
+	twoReq := config.Repository{Alias: "sample", Repository: "owner/name", RequiredChecks: []string{"test", "build"}, StartLimit: time.Minute}
+	onePending := []forge.Status{{ID: 1, Name: "test", Conclusion: contract.ConclusionPending}}
+	twoPending := []forge.Status{
+		{ID: 1, Name: "test", Conclusion: contract.ConclusionPending},
+		{ID: 2, Name: "build", Conclusion: contract.ConclusionPending},
+	}
+	jobByName := func(m map[string]struct {
+		job    forge.Job
+		proven bool
+		err    error
+	}) func(forge.Status) (forge.Job, bool, error) {
+		return func(st forge.Status) (forge.Job, bool, error) {
+			r := m[st.Name]
+			return r.job, r.proven, r.err
+		}
+	}
+	type jr = struct {
+		job    forge.Job
+		proven bool
+		err    error
+	}
+	for name, tc := range map[string]struct {
+		repo        config.Repository
+		reviews     []forge.Review
+		statuses    []forge.Status
+		jobFn       func(forge.Status) (forge.Job, bool, error)
+		wantStep    string
+		wantErr     error
+		wantSettled bool
+	}{
+		"stale queued": {
+			repo: oneReq, reviews: stale, statuses: onePending,
+			jobFn:    jobByName(map[string]jr{"test": {forge.Job{Queued: true}, true, nil}}),
+			wantStep: contract.NextAddressReview, wantSettled: true,
+		},
+		"stale running": {
+			repo: oneReq, reviews: stale, statuses: onePending,
+			jobFn:    jobByName(map[string]jr{"test": {forge.Job{Queued: false}, true, nil}}),
+			wantStep: contract.NextReleaseHold, wantSettled: true,
+		},
+		"stale unread": {
+			repo: oneReq, reviews: stale, statuses: onePending,
+			jobFn:    jobByName(map[string]jr{"test": {forge.Job{}, false, forge.ErrUnavailable}}),
+			wantStep: "", wantErr: forge.ErrUnavailable, wantSettled: false,
+		},
+		"no stale unread": {
+			repo: oneReq, reviews: nil, statuses: onePending,
+			jobFn:    jobByName(map[string]jr{"test": {forge.Job{}, false, forge.ErrUnavailable}}),
+			wantStep: contract.NextReleaseHold, wantSettled: true,
+		},
+		"stale mixed running+unread": {
+			repo: twoReq, reviews: stale, statuses: twoPending,
+			jobFn: jobByName(map[string]jr{
+				"test":  {forge.Job{Queued: false}, true, nil},
+				"build": {forge.Job{}, false, forge.ErrUnavailable},
+			}),
+			wantStep: contract.NextReleaseHold, wantSettled: true,
+		},
+		"stale mixed unread+running": {
+			repo: twoReq, reviews: stale, statuses: twoPending,
+			jobFn: jobByName(map[string]jr{
+				"test":  {forge.Job{}, false, forge.ErrUnavailable},
+				"build": {forge.Job{Queued: false}, true, nil},
+			}),
+			wantStep: contract.NextReleaseHold, wantSettled: true,
+		},
+		"stale mixed queued+unread": {
+			repo: twoReq, reviews: stale, statuses: twoPending,
+			jobFn: jobByName(map[string]jr{
+				"test":  {forge.Job{Queued: true}, true, nil},
+				"build": {forge.Job{}, false, forge.ErrUnavailable},
+			}),
+			wantStep: "", wantErr: forge.ErrUnavailable, wantSettled: false,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reader := &stubPullReader{
+				reviews: tc.reviews, statuses: tc.statuses,
+				jobFn: tc.jobFn, history: setup.history,
+			}
+			state, err := pullState(t.Context(), cfg, reader, tc.repo, open, rev, secret.Token{})
+			if state.NextStep != tc.wantStep || !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && err != nil) {
+				t.Errorf("pullState: step=%q err=%v, want step=%q err=%v", state.NextStep, err, tc.wantStep, tc.wantErr)
+			}
+			settled, serr := isSettled(t.Context(), cfg, reader, tc.repo, open, rev, secret.Token{})
+			if settled != tc.wantSettled || !errors.Is(serr, tc.wantErr) || (tc.wantErr == nil && serr != nil) {
+				t.Errorf("isSettled: settled=%t err=%v, want settled=%t err=%v", settled, serr, tc.wantSettled, tc.wantErr)
+			}
+		})
+	}
+}
+
+type stubHoldSetup struct {
+	history forge.History
+}
+
+func (s *stubHoldSetup) History(context.Context, string, int64, string) (forge.History, error) {
+	return s.history, nil
+}
+
+func (s *stubHoldSetup) CreatePull(context.Context, string, forge.NewPull) (int64, error) {
+	panic("unused")
+}
+
+func (s *stubHoldSetup) EditPull(context.Context, string, int64, string, string) error {
+	panic("unused")
+}
+
+func (s *stubHoldSetup) AddLabel(context.Context, string, int64, string) error {
+	s.history.Present = true
+	s.history.Events = append(s.history.Events, forge.LabelEvent{ID: 2, User: 1, Added: true})
+	return nil
+}
+
+func (s *stubHoldSetup) RemoveLabel(context.Context, string, int64, string) error {
+	panic("unused")
+}
+
+func (s *stubHoldSetup) Comment(_ context.Context, _ string, _ int64, body string) error {
+	s.history.Comments = append(s.history.Comments, forge.Comment{ID: 1, User: 1, Body: body})
+	return nil
+}
+
+func TestPullStateStopsOnRateLimit(t *testing.T) {
+	stateDir := t.TempDir()
+	setup := &stubHoldSetup{}
+	if _, err := (hold.Holds{Reader: setup, Writer: setup, StateDir: stateDir, Repository: "owner/name", Label: "hold"}).Place(t.Context(), hold.Request{Owner: "agent", PullRequest: 7}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Forge: &config.Forge{HoldLabel: "hold"}, StateDir: stateDir, Principal: "agent"}
+	repo := config.Repository{Alias: "sample", Repository: "owner/name", RequiredChecks: []string{"test"}, StartLimit: time.Minute}
+	rev := contract.Revision{Repository: "sample", PullRequest: 7, Head: head}
+	open := forge.Pull{Number: 7, Head: head, Base: "main", State: contract.StateOpen, Conflict: forge.ConflictNone, Changed: time.Now().Add(-time.Hour)}
+	for _, stop := range []struct {
+		name string
+		err  error
+	}{
+		{"rate_limited", forge.ErrRateLimited},
+		{"not_permitted", forge.ErrNotPermitted},
+	} {
+		for name, tc := range map[string]struct {
+			reader *stubPullReader
+			calls  []string
+		}{
+			"reviews": {
+				reader: &stubPullReader{reviewsErr: stop.err},
+				calls:  []string{"reviews"},
+			},
+			"statuses": {
+				reader: &stubPullReader{statusesErr: stop.err},
+				calls:  []string{"reviews", "statuses"},
+			},
+			"non-required unread": {
+				reader: &stubPullReader{
+					statuses: []forge.Status{
+						{ID: 1, Name: "test", Conclusion: contract.ConclusionFailure},
+						{ID: 2, Name: "other", Conclusion: contract.ConclusionSkipped, Unread: stop.err},
+					},
+				},
+				calls: []string{"reviews", "statuses"},
+			},
+			"markQueued": {
+				reader: &stubPullReader{
+					statuses: []forge.Status{{ID: 1, Name: "test", Conclusion: contract.ConclusionPending}},
+					jobErr:   stop.err,
+				},
+				calls: []string{"reviews", "statuses", "jobs"},
+			},
+			"held": {
+				reader: &stubPullReader{
+					statuses:   []forge.Status{{ID: 1, Name: "test", Conclusion: contract.ConclusionFailure}},
+					historyErr: stop.err,
+				},
+				calls: []string{"reviews", "statuses", "history"},
+			},
+		} {
+			t.Run(stop.name+"/"+name, func(t *testing.T) {
+				state, err := pullState(t.Context(), cfg, tc.reader, repo, open, rev, secret.Token{})
+				if !errors.Is(err, stop.err) || state.NextStep != "" || !slices.Equal(tc.reader.calls, tc.calls) {
+					t.Errorf("state=%+v err=%v calls=%v (want %v)", state, err, tc.reader.calls, tc.calls)
+				}
+			})
+		}
+	}
+}
+
+func TestNextStepReviewsError(t *testing.T) {
+	cfg := &config.Config{Forge: &config.Forge{HoldLabel: "hold"}, Principal: "agent"}
+	repo := config.Repository{Alias: "sample", Repository: "owner/name", RequiredChecks: []string{"test", "build"}, StartLimit: time.Minute}
+	rev := contract.Revision{Repository: "sample", PullRequest: 7, Head: head}
+	open := forge.Pull{Number: 7, Head: head, Base: "main", State: contract.StateOpen, Conflict: forge.ConflictNone, Changed: time.Now().Add(-time.Hour)}
+	draftErr := errors.Join(forge.ErrInvalid)
+	unreadErr := forge.ErrUnavailable
+	for name, tc := range map[string]struct {
+		pull   forge.Pull
+		reader *stubPullReader
+		step   string
+		err    error
+		calls  []string
+	}{
+		"conflict skips statuses": {
+			pull:   forge.Pull{Number: 7, Head: head, Base: "main", State: contract.StateOpen, Conflict: forge.ConflictFound},
+			reader: &stubPullReader{reviewsErr: draftErr},
+			step:   contract.NextRefresh,
+			calls:  []string{"reviews"},
+		},
+		"failing required check": {
+			pull: open,
+			reader: &stubPullReader{
+				reviewsErr: draftErr,
+				statuses: []forge.Status{
+					{ID: 1, Name: "test", Conclusion: contract.ConclusionFailure},
+					{ID: 2, Name: "build", Conclusion: contract.ConclusionPending},
+				},
+			},
+			step:  contract.NextFixChecks,
+			calls: []string{"reviews", "statuses"},
+		},
+		"failing required check with unread required": {
+			pull: open,
+			reader: &stubPullReader{
+				reviewsErr: draftErr,
+				statuses: []forge.Status{
+					{ID: 1, Name: "test", Conclusion: contract.ConclusionFailure},
+					{ID: 2, Name: "build", Conclusion: contract.ConclusionSkipped, Unread: unreadErr},
+				},
+			},
+			step:  contract.NextFixChecks,
+			err:   unreadErr,
+			calls: []string{"reviews", "statuses"},
+		},
+		"passing required checks keep reviews error": {
+			pull: open,
+			reader: &stubPullReader{
+				reviewsErr: draftErr,
+				statuses: []forge.Status{
+					{ID: 1, Name: "test", Conclusion: contract.ConclusionSuccess},
+					{ID: 2, Name: "build", Conclusion: contract.ConclusionSuccess},
+				},
+			},
+			err:   draftErr,
+			calls: []string{"reviews", "statuses"},
+		},
+		"closed keeps reviews error": {
+			pull:   forge.Pull{Number: 7, Head: head, Base: "main", State: contract.StateClosed, Conflict: forge.ConflictFound},
+			reader: &stubPullReader{reviewsErr: draftErr},
+			err:    draftErr,
+			calls:  []string{"reviews"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state, err := pullState(t.Context(), cfg, tc.reader, repo, tc.pull, rev, secret.Token{})
+			if state.Findings != nil || state.NextStep != tc.step || !errors.Is(err, tc.err) || (tc.err == nil && err != nil) || !slices.Equal(tc.reader.calls, tc.calls) {
+				t.Errorf("state=%+v err=%v (want %v) calls=%v (want %v)", state, err, tc.err, tc.reader.calls, tc.calls)
+			}
+		})
+	}
+	t.Run("wait_event settles on failing check with draft review", func(t *testing.T) {
+		shortPolls(t, time.Millisecond)
+		f, cfg := newWaitForge(t, func(f *waitForge, _ int) {
+			f.required = "failure"
+		})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/repos/owner/name/pulls/7/reviews" {
+				w.Header().Set("X-Total-Count", "1")
+				io.WriteString(w, "[]")
+				return
+			}
+			f.serve(w, r)
+		}))
+		t.Cleanup(server.Close)
+		cfg, _ = load(t, strings.Replace(forgeFile(server.URL, "%TOKEN%"), `"test", "build"`, `"test"`, 1))
+		if got := ask(t, cfg, "workflow_status", `{"pull_request":7}`); !strings.Contains(got, `"next_step":"fix_checks"`) || strings.Contains(got, `"findings"`) {
+			t.Errorf("workflow_status: %s", got)
+		}
+		if got := waited(t, cfg, settle); got != eventReply(head, "settled", 0) {
+			t.Errorf("wait_event: %s", got)
+		}
+	})
 }

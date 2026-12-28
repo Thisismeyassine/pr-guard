@@ -15,6 +15,16 @@ import (
 // An error must give a nil interface, not one with a nil pointer.
 func TestOpen(t *testing.T) {
 	const address = "https://forge.example"
+	// Only a forge that pr-guard writes to can say what happened to a label.
+	for kind, url := range map[string]string{forge.Forgejo: address, forge.GitHub: "https://github.com"} {
+		reader, err := Reader(kind, url, "read")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := reader.(forge.HistoryReader); ok != forge.CanWrite(kind) {
+			t.Errorf("%s: history reader %v", kind, ok)
+		}
+	}
 	if reader, err := Reader(forge.Forgejo, address, "read"); err != nil || reader == nil {
 		t.Errorf("%v, %v", reader, err)
 	}
@@ -43,6 +53,27 @@ func TestOpen(t *testing.T) {
 	}
 	if writer, err := Writer(forge.Forgejo, address, "read", "read"); err == nil || writer != nil {
 		t.Errorf("one token: %v, %v", writer, err)
+	}
+}
+
+// Both forges have two parts, so a name of a nested group is refused.
+func TestCheckRepository(t *testing.T) {
+	for _, kind := range []string{forge.Forgejo, forge.GitHub} {
+		for name, valid := range map[string]bool{
+			"owner/name": true, "o/.name_-2": true,
+			"": false, "owner": false, "/name": false, "owner/": false, "owner/..": false, "./name": false,
+			"owner/na me": false, "group/subgroup/project": false,
+		} {
+			if err := CheckRepository(kind, name); (err == nil) != valid {
+				t.Errorf("%s %q: %v", kind, name, err)
+			}
+		}
+	}
+	if CheckRepository(forge.Forgejo, "o.o/name") != nil || CheckRepository(forge.GitHub, "o.o/name") == nil {
+		t.Error("only a GitHub owner has no dot")
+	}
+	if CheckRepository("other", "owner/name") == nil {
+		t.Error("an unknown kind")
 	}
 }
 

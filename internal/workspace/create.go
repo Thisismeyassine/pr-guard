@@ -45,6 +45,9 @@ type Setup struct {
 	Principal              string
 	Remote                 Remote
 	MaxWorkspaces          int
+	ArchiveLimit           int64 // Bytes. Only Retire writes archives.
+	// Recreatable are names and paths of ignored files that Retire may delete.
+	Recreatable []string
 }
 
 // record is one workspace. It is written before the first effect with
@@ -61,11 +64,56 @@ type record struct {
 	// The proof that the directory is still this worktree: the content of its
 	// .git file and its inode. Both stay the same after a restart. The number of
 	// the device can change then, so it is not kept.
-	Link  string `json:"link"`
-	Inode uint64 `json:"inode"`
+	Link        string   `json:"link"`
+	Inode       uint64   `json:"inode"`
+	Publication *Pending `json:"publication,omitzero"` // The last one.
+	// A move of HEAD without a confirmed end. The workspace is then unresolved.
+	Merge *Merging `json:"merge,omitzero"`
+	// Publication.Unpushed. The workspace is then unresolved.
+	Unpushed string `json:"unpushed,omitzero"`
+	// The commit that the last refresh left HEAD at, if it is not Base.
+	Refreshed string `json:"refreshed,omitzero"`
+	// The pull request and its head that the last publish with the outcome ok
+	// proved. Both are set or both are not.
+	PullRequest int64    `json:"pull_request,omitzero"`
+	Head        string   `json:"head,omitzero"`
+	Removal     *removal `json:"removal,omitzero"` // Unresolved is set with it.
+	// The server confirmed that a publication created the remote branch. False
+	// means that it is not proven, as in an older record. It does not say that the
+	// branch is still the same one.
+	BranchCreated bool `json:"branch_created,omitzero"`
 }
 
-// CloneURL returns where Git fetches the repository owner/name of a forge.
+// Pending is the record of a publication. It is stored before the first effect,
+// and internal/publish settles it from Git evidence.
+type Pending struct {
+	Request contract.PublishRequest `json:"request"`
+	// Parent, Commit and Before are stored together before HEAD can move. So
+	// without Commit, HEAD was not moved.
+	Parent string `json:"parent,omitzero"`
+	Commit string `json:"commit,omitzero"`
+	// Before has the index entries of the paths until the index has the commit.
+	Before map[string]string `json:"before,omitzero"`
+	// Title and Body are what the text command wrote before the commit. Both are
+	// empty without one.
+	Title string `json:"title,omitzero"`
+	Body  string `json:"body,omitzero"`
+	// Undescribed: a push moves the head, and nothing proves yet that the text
+	// command has described the pull request for it.
+	Undescribed bool `json:"undescribed,omitzero"`
+	// Previous is the closed publication below this one. It has none itself.
+	Previous *Pending `json:"previous,omitzero"`
+}
+
+// Texts are the title and the description that the publication was made with.
+func (p *Pending) Texts() (title, body string) {
+	if p.Title != "" {
+		return p.Title, p.Body
+	}
+	return p.Request.Title, p.Request.Body
+}
+
+// CloneURL returns where Git fetches the repository of this name on a forge.
 func CloneURL(forgeURL, repository string) string {
 	return strings.TrimSuffix(forgeURL, "/") + "/" + repository + ".git"
 }

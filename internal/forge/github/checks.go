@@ -68,7 +68,7 @@ func (n workflowRun) replaces(r workflowRun) bool {
 // IDs do not say which is newer: of the current results of a name, the worst one
 // counts. The ID of an entry only makes it the newest of its name.
 func (c *Client) Statuses(ctx context.Context, repo, commit string) ([]forge.Status, error) {
-	if forge.CheckRepository(forge.GitHub, repo) != nil || !contract.IsCommit(commit) {
+	if CheckRepository(repo) != nil || !contract.IsCommit(commit) {
 		return nil, errors.New("read statuses: bad repository name or commit ID")
 	}
 	var suites struct {
@@ -97,10 +97,17 @@ func (c *Client) Statuses(ctx context.Context, repo, commit string) ([]forge.Sta
 		return nil, err
 	}
 
-	worst := map[string]string{}
-	add := func(name, conclusion string) {
-		if old, found := worst[name]; !found || rank[conclusion] > rank[old] {
-			worst[name] = conclusion
+	// Of equal results, one that says more than "unknown" counts.
+	worst, running, started := map[string]forge.Status{}, map[string]bool{}, map[string]bool{}
+	// state is the status of a check run or a workflow run. A commit status has
+	// none, so it does not say that nothing runs.
+	add := func(name, state, conclusion string, known bool) {
+		pending := known && conclusion == contract.ConclusionPending
+		running[name] = running[name] || pending
+		started[name] = started[name] || pending && state != "queued" && state != "requested" && state != "pending"
+		old, found := worst[name]
+		if !found || rank[conclusion] > rank[old.Conclusion] || rank[conclusion] == rank[old.Conclusion] && known {
+			worst[name] = forge.Status{Name: name, Conclusion: conclusion, Unknown: !known}
 		}
 	}
 	bySuite := map[int64]workflowRun{}
@@ -138,31 +145,39 @@ func (c *Client) Statuses(ctx context.Context, repo, commit string) ([]forge.Sta
 		if found && (!counted[run.Event] || jobReplaced(run, *job.Name)) {
 			continue
 		}
-		result := conclude(job.Status, job.Conclusion)
+		state := job.Status
+		result, known := conclude(state, job.Conclusion)
 		// While a run is tried again, a finished job can be of the old attempt.
-		if found && run.Attempt > 1 && run.Status != "completed" {
-			result = conclude("in_progress", "")
+		// It has the state of the run: a run that waits for a person does not run.
+		if found && run.Attempt > 1 && run.Status != "completed" && job.Status == "completed" {
+			state = run.Status
+			result, known = conclude(state, "")
 		}
-		add(*job.Name, result)
+		add(*job.Name, state, result, known)
 		shown[job.Suite.ID] = append(shown[job.Suite.ID], result)
 	}
 	// A run can fail or wait without a job that shows it. It is then an entry
 	// with the name of the workflow. A run never adds a success.
 	for _, run := range runs {
-		result := conclude(run.Status, run.Conclusion)
-		if counted[run.Event] && !replaced(run) && rank[result] > rank[conclude("completed", "success")] && !slices.Contains(shown[run.SuiteID], result) {
-			add(run.Name, result)
+		result, known := conclude(run.Status, run.Conclusion)
+		if counted[run.Event] && !replaced(run) && rank[result] > rank[contract.ConclusionSuccess] && !slices.Contains(shown[run.SuiteID], result) {
+			add(run.Name, run.Status, result, known)
 		}
 	}
 	for _, status := range statuses {
 		if status.Context == nil {
 			return nil, fmt.Errorf("read statuses: %w", forge.ErrInvalid)
 		}
-		add(*status.Context, concludeState(status.State))
+		conclusion, known := concludeState(status.State)
+		add(*status.Context, "", conclusion, known)
 	}
 	var entries []forge.Status
 	for i, name := range slices.Sorted(maps.Keys(worst)) {
-		entries = append(entries, forge.Status{ID: int64(i) + 1, Name: name, Conclusion: worst[name]})
+		entry := worst[name]
+		entry.ID = int64(i) + 1
+		entry.Running = running[name] && (entry.Unknown || entry.Conclusion != contract.ConclusionPending)
+		entry.Queued = !entry.Unknown && entry.Conclusion == contract.ConclusionPending && !started[name]
+		entries = append(entries, entry)
 	}
 	return entries, nil
 }

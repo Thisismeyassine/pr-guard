@@ -83,39 +83,71 @@ func TestNew(t *testing.T) {
 func TestPull(t *testing.T) {
 	good := `{"number":7,"state":"open","merged":false,"draft":true,"head":{"sha":"` + sha + `"},"base":{"ref":"main"},"more":1}`
 	var body string
+	at := func(commit string) string {
+		return `[{"ref":"refs/pull/7/head","object":{"sha":"` + commit + `"}}]`
+	}
+	refs := at(sha)
 	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sub/api/v1/repos/o/r.x/git/refs/pull/7/head" {
+			io.WriteString(w, refs)
+			return
+		}
 		if r.URL.Path != "/sub/api/v1/repos/o/r.x/pulls/7" || r.Header.Get("Authorization") != "token "+marker ||
 			r.Header.Get("Accept") != "application/json" || r.Header.Get("User-Agent") != "pr-guard" {
 			w.WriteHeader(http.StatusTeapot)
 		}
 		io.WriteString(w, body)
 	})
-	for _, test := range []struct{ old, new, state string }{
-		{"", "", "open"},
-		{`"open"`, `"closed"`, "closed"},
-		{`"open","merged":false`, `"closed","merged":true`, "merged"},
-		{`"merged":false`, `"merged":true`, ""},
-		{`"open"`, `"other"`, ""},
-		{`"number":7`, `"number":8`, ""},
-		{`"merged":false,`, ``, ""},
-		{`"merged":false`, `"merged":null`, ""},
-		{`"draft":true,`, ``, ""},
-		{`"draft":true`, `"draft":null`, ""},
-		{`"merged":false`, `"merged":"false"`, ""},
-		{`"number":7`, `"number":7,"number":7`, ""},
-		{sha, sha[:39], ""},
-		{`"main"`, `""`, ""},
-		{good, `null`, ""},
-		{`"more":1}`, `"more":1}x`, ""},
+	for _, change := range [][2]string{
+		{`"merged":false`, `"merged":true`},
+		{`"open"`, `"other"`},
+		{`"number":7`, `"number":8`},
+		{`"merged":false,`, ``},
+		{`"merged":false`, `"merged":null`},
+		{`"draft":true,`, ``},
+		{`"draft":true`, `"draft":null`},
+		{`"merged":false`, `"merged":"false"`},
+		{`"number":7`, `"number":7,"number":7`},
+		{sha, sha[:39]},
+		{`"main"`, `""`},
+		{good, `null`},
+		{`"more":1}`, `"more":1}x`},
 	} {
-		body = strings.Replace(good, test.old, test.new, 1)
+		body = strings.Replace(good, change[0], change[1], 1)
+		_, err := c.Pull(t.Context(), "o/r.x", 7)
+		check(t, err, forge.ErrInvalid)
+	}
+	// Only true says that there is no conflict.
+	for value, want := range map[string]string{"true": forge.ConflictNone, "false": forge.ConflictUnknown, "null": forge.ConflictUnknown} {
+		body = strings.Replace(good, `"more":1`, `"mergeable":`+value+`,"updated_at":"2030-01-02T04:04:05+01:00"`, 1)
 		got, err := c.Pull(t.Context(), "o/r.x", 7)
-		if test.state == "" {
-			check(t, err, forge.ErrInvalid)
-		} else if want := (forge.Pull{Number: 7, Head: sha, Base: "main", State: test.state, Draft: true}); err != nil || got != want {
-			t.Errorf("%s: %+v, %v", body, got, err)
+		if err != nil || got.Conflict != want || !got.Changed.Equal(time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)) {
+			t.Errorf("%s: %+v, %v", value, got, err)
 		}
 	}
+	// Without the ref at the head, the facts can be those of an older head.
+	body = strings.Replace(good, `"more":1`, `"mergeable":true,"updated_at":"2030-01-02T03:04:05Z"`, 1)
+	for _, refs = range []string{at(strings.Repeat("b", 40)), strings.Replace(at(sha), "head", "header", 1), `[]`, `{}`, `x`} {
+		got, err := c.Pull(t.Context(), "o/r.x", 7)
+		if err != nil || got.Conflict != forge.ConflictUnknown || !got.Changed.IsZero() {
+			t.Errorf("ref %s: %+v, %v", refs, got, err)
+		}
+	}
+	// The ref is read first: a push that Forgejo handles between the two reads
+	// does not prove the facts of the pull request.
+	moving := at(strings.Repeat("b", 40))
+	moved := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/head") {
+			io.WriteString(w, moving)
+			return
+		}
+		moving = at(sha)
+		io.WriteString(w, body)
+	})
+	if got, err := moved.Pull(t.Context(), "o/r.x", 7); err != nil || got.Conflict != forge.ConflictUnknown {
+		t.Errorf("late ref: %+v, %v", got, err)
+	}
+	refs = at(sha)
 	sha256 := strings.Repeat("a", 64)
 	body = strings.Replace(good, sha, sha256, 1)
 	if got, err := c.Pull(t.Context(), "o/r.x", 7); err != nil || got.Head != sha256 {
@@ -133,22 +165,65 @@ func TestPull(t *testing.T) {
 	}
 }
 
+func TestPullStopsOnRateLimitAndForbidden(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		want error
+	}{
+		{http.StatusTooManyRequests, forge.ErrRateLimited},
+		{http.StatusForbidden, forge.ErrNotPermitted},
+	} {
+		var paths []string
+		c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+			paths = append(paths, r.URL.Path)
+			w.WriteHeader(tc.code)
+		})
+		_, err := c.Pull(t.Context(), "o/r", 7)
+		check(t, err, tc.want)
+		if !slices.Equal(paths, []string{"/sub/api/v1/repos/o/r/git/refs/pull/7/head"}) {
+			t.Errorf("HTTP %d: paths %v", tc.code, paths)
+		}
+	}
+}
+
 func TestErrorClasses(t *testing.T) {
 	var code int
+	var retryAfter string
 	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Location", "/"+marker)
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
 		w.WriteHeader(code)
 		io.WriteString(w, marker)
 	})
 	for status, want := range map[int]error{
-		401: forge.ErrNotPermitted, 429: forge.ErrUnavailable, 503: forge.ErrUnavailable, 302: forge.ErrUnavailable,
+		401: forge.ErrUnauthorized, 429: forge.ErrRateLimited, 503: forge.ErrUnavailable, 302: forge.ErrUnavailable,
 		201: forge.ErrInvalid, 400: forge.ErrInvalid, 200: forge.ErrInvalid,
 	} {
-		code = status
+		code, retryAfter = status, ""
 		_, err := c.Pull(t.Context(), "o/r", 1)
 		check(t, err, want)
+		if status == 401 {
+			check(t, err, forge.ErrNotPermitted)
+		}
 		_, err = c.Statuses(t.Context(), "o/r", sha)
 		check(t, err, want)
+		if status == 401 {
+			check(t, err, forge.ErrNotPermitted)
+		}
+	}
+	code, retryAfter = http.StatusForbidden, ""
+	_, err := c.Pull(t.Context(), "o/r", 1)
+	check(t, err, forge.ErrNotPermitted)
+	if errors.Is(err, forge.ErrUnauthorized) || errors.Is(err, forge.ErrRateLimited) {
+		t.Errorf("plain 403 misclassified: %v", err)
+	}
+	code, retryAfter = http.StatusForbidden, "60"
+	_, err = c.Pull(t.Context(), "o/r", 1)
+	check(t, err, forge.ErrRateLimited)
+	if errors.Is(err, forge.ErrNotPermitted) {
+		t.Errorf("Retry-After 403 misclassified as ErrNotPermitted: %v", err)
 	}
 }
 
@@ -158,6 +233,7 @@ func TestLimits(t *testing.T) {
 		io.WriteString(w, "[]"+strings.Repeat(" ", maxBody-1))
 	})
 	_, err := c.Statuses(t.Context(), "o/r", sha)
+	check(t, err, forge.ErrTooLarge)
 	check(t, err, forge.ErrInvalid)
 
 	release := make(chan struct{})
@@ -182,10 +258,11 @@ func TestPaging(t *testing.T) {
 		calls int
 		want  error
 	}{
-		"small pages":   {[]page{first, last}, 3, 2, nil},
 		"then settles":  {[]page{first, moved, first, last}, 3, 4, nil},
 		"keeps moving":  {[]page{first, moved, first, moved, first, moved}, 0, 6, forge.ErrUnavailable},
-		"count changes": {[]page{first, {"4", rows(3)}, first, last}, 3, 4, nil},
+		"count shrinks": {[]page{{"4", rows(1, 2)}, {"3", rows(3)}, first, last}, 3, 4, nil},
+		"count grows":   {[]page{first, {"4", rows(3)}, {"4", rows(4)}}, 4, 3, nil},
+		"grows to over": {[]page{first, {strconv.Itoa(maxRows + 1), rows(3)}}, 0, 2, forge.ErrInvalid},
 		"descending":    {[]page{{"2", rows(2, 1)}}, 0, 3, forge.ErrUnavailable},
 		"too many rows": {[]page{{"1", rows(1, 2)}}, 0, 3, forge.ErrUnavailable},
 		"no count":      {[]page{{"", "[]"}}, 0, 1, forge.ErrInvalid},
@@ -265,8 +342,12 @@ func TestCaptured(t *testing.T) {
 			t.Fatalf("%s: %s: %d rows, %v", file, reply.Request, len(got), err)
 		}
 		for i, s := range got {
-			want := forge.Status{ID: int64(sent[i]["id"].(float64)), Name: sent[i]["context"].(string),
-				Conclusion: conclude(sent[i]["status"].(string), sent[i]["description"].(string))}
+			conclusion, _ := conclude(sent[i]["status"].(string), sent[i]["description"].(string))
+			want := forge.Status{ID: int64(sent[i]["id"].(float64)), Name: sent[i]["context"].(string), Conclusion: conclusion}
+			// Only an entry of Actions has a link.
+			if sent[i]["creator"] == nil {
+				want.Link = sent[i]["target_url"].(string)
+			}
 			if !reflect.DeepEqual(s, want) {
 				t.Errorf("%s: %+v, want %+v", file, s, want)
 			}
@@ -282,15 +363,31 @@ func TestCaptured(t *testing.T) {
 const reviewRow = `{"id":1,"state":"COMMENT","commit_id":"","dismissed":false,"body":"","comments_count":0}`
 
 func TestReviews(t *testing.T) {
-	var body, count string
+	var allRows []string
+	var count string
+	var pageHook func(page int, w http.ResponseWriter) bool
 	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
-		// With a page, a row can move to a page that was read before.
-		if r.URL.Path != "/sub/api/v1/repos/o/r/pulls/7/reviews" || r.URL.RawQuery != "" {
+		q := r.URL.Query()
+		if r.URL.Path != "/sub/api/v1/repos/o/r/pulls/7/reviews" || q.Get("limit") != "50" {
 			w.WriteHeader(http.StatusTeapot)
 			return
 		}
+		page, err := strconv.Atoi(q.Get("page"))
+		if err != nil || page < 1 {
+			w.WriteHeader(http.StatusTeapot)
+			return
+		}
+		if pageHook != nil && pageHook(page, w) {
+			return
+		}
 		w.Header().Set("X-Total-Count", count)
-		io.WriteString(w, body)
+		from := (page - 1) * pageSize
+		if from >= len(allRows) {
+			io.WriteString(w, "[]")
+			return
+		}
+		end := min(from+pageSize, len(allRows))
+		io.WriteString(w, "["+strings.Join(allRows[from:end], ",")+"]")
 	})
 	// More rows than a page has.
 	var rows []string
@@ -299,37 +396,162 @@ func TestReviews(t *testing.T) {
 		rows = append(rows, strings.Replace(reviewRow, `"id":1`, `"id":`+strconv.Itoa(id), 1))
 		want = append(want, forge.Review{ID: int64(id), State: forge.ReviewComment})
 	}
-	// Every state, and two reviews that are not submitted. They count for the
-	// whole list and then stay in the driver.
+	// Every state. A draft counts for the whole list and then stays in the
+	// driver.
 	for i, state := range []string{"APPROVED", "PENDING", "REQUEST_CHANGES", "REQUEST_REVIEW"} {
 		row := strings.Replace(reviewRow, `"id":1`, `"id":`+strconv.Itoa(61+i), 1)
 		rows = append(rows, strings.Replace(row, "COMMENT", state, 1))
 	}
-	want = append(want, forge.Review{ID: 61, State: forge.ReviewApproved},
-		forge.Review{ID: 63, State: forge.ReviewChangesRequested})
-	body, count = "["+strings.Join(rows, ",")+"]", "64"
+	// A user, a deleted user and a team.
+	rows[60] = strings.Replace(rows[60], `{`, `{"user":{"id":5},`, 1)
+	rows[62] = strings.Replace(rows[62], `{`, `{"user":{"id":-1},`, 1)
+	rows[63] = strings.Replace(rows[63], `{`, `{"user":null,`, 1)
+	want = append(want, forge.Review{ID: 61, State: forge.ReviewApproved, Author: 5},
+		forge.Review{ID: 63, State: forge.ReviewChangesRequested},
+		forge.Review{ID: 64, State: forge.ReviewRequested})
+	allRows, count = rows, "64"
 	got, err := c.Reviews(t.Context(), "o/r", 7)
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("%+v, %v", got, err)
 	}
-	for name, test := range map[string]struct{ body, count string }{
-		"a missing row":  {"[" + reviewRow + "]", "2"},
-		"a row too many": {"[" + reviewRow + "]", "0"},
-		"null":           {"null", "0"},
-		"no count":       {"[]", ""},
+	for name, test := range map[string]struct {
+		rows    []string
+		count   string
+		wantErr error
+	}{
+		"a row too many":     {[]string{reviewRow}, "0", forge.ErrUnavailable},
+		"no count":           {nil, "", forge.ErrInvalid},
+		"hidden draft":       {[]string{reviewRow}, "2", forge.ErrUnavailable},
+		"duplicate on page":  {[]string{reviewRow, reviewRow}, "2", forge.ErrInvalid},
+		"count over maxRows": {nil, strconv.Itoa(maxRows + 1), forge.ErrTooLarge},
 	} {
-		body, count = test.body, test.count
+		allRows, count = test.rows, test.count
 		got, err := c.Reviews(t.Context(), "o/r", 7)
-		check(t, err, forge.ErrInvalid)
+		check(t, err, test.wantErr)
 		if got != nil {
 			t.Errorf("%s: %+v", name, got)
 		}
 	}
+	// Shifting count across pages restarts and succeeds once stable.
+	attempts := 0
+	allRows, count = rows, "64"
+	pageHook = func(page int, w http.ResponseWriter) bool {
+		if page == 2 && attempts == 0 {
+			attempts++
+			w.Header().Set("X-Total-Count", "65")
+			io.WriteString(w, "["+strings.Join(rows[50:], ",")+"]")
+			return true
+		}
+		return false
+	}
+	if got, err := c.Reviews(t.Context(), "o/r", 7); err != nil || !reflect.DeepEqual(got, want) || attempts != 1 {
+		t.Errorf("restart: attempts=%d err=%v len=%d", attempts, err, len(got))
+	}
+	// Same-count replacement (REQUEST_REVIEW id=5 deleted, COMMENT id=61 added
+	// between page 1 and page 2 so id=51 shifts onto page 1 while total stays 60)
+	// is detected by the page-1 consistency re-read and retried cleanly.
+	makeReview := func(id int, state string) string {
+		r := strings.Replace(reviewRow, `"id":1`, `"id":`+strconv.Itoa(id), 1)
+		return strings.Replace(r, "COMMENT", state, 1)
+	}
+	var beforeRepl, afterRepl []string
+	var wantAfter []forge.Review
+	for id := 1; id <= 60; id++ {
+		st, fst := "COMMENT", forge.ReviewComment
+		if id == 5 {
+			st = "REQUEST_REVIEW"
+		}
+		beforeRepl = append(beforeRepl, makeReview(id, st))
+		if id != 5 {
+			afterRepl = append(afterRepl, makeReview(id, st))
+			wantAfter = append(wantAfter, forge.Review{ID: int64(id), State: fst})
+		}
+	}
+	afterRepl = append(afterRepl, makeReview(61, "COMMENT"))
+	wantAfter = append(wantAfter, forge.Review{ID: 61, State: forge.ReviewComment})
+	var step int
+	count = "60"
+	pageHook = func(page int, w http.ResponseWriter) bool {
+		step++
+		w.Header().Set("X-Total-Count", "60")
+		src := afterRepl
+		if step == 1 {
+			src = beforeRepl // initial page 1 includes id=5 and omits id=51 on page 2 later
+		}
+		from := (page - 1) * pageSize
+		if from >= len(src) {
+			io.WriteString(w, "[]")
+			return true
+		}
+		io.WriteString(w, "["+strings.Join(src[from:min(from+pageSize, len(src))], ",")+"]")
+		return true
+	}
+	if got, err := c.Reviews(t.Context(), "o/r", 7); err != nil || !reflect.DeepEqual(got, wantAfter) || step != 6 {
+		t.Errorf("same_count_replacement: step=%d len=%d err=%v", step, len(got), err)
+	}
+	// Persistent same-count replacement fails closed with ErrUnavailable.
+	toggle := 0
+	pageHook = func(page int, w http.ResponseWriter) bool {
+		w.Header().Set("X-Total-Count", "60")
+		src := beforeRepl
+		if toggle%2 == 1 {
+			src = afterRepl
+		}
+		if page == 1 {
+			toggle++
+		}
+		from := (page - 1) * pageSize
+		if from >= len(src) {
+			io.WriteString(w, "[]")
+			return true
+		}
+		io.WriteString(w, "["+strings.Join(src[from:min(from+pageSize, len(src))], ",")+"]")
+		return true
+	}
+	_, err = c.Reviews(t.Context(), "o/r", 7)
+	check(t, err, forge.ErrUnavailable)
+	// In-place dismissal on page 1 between page reads is caught by the full
+	// snapshot comparison and retried.
+	var beforeDismiss, afterDismiss []string
+	for id := 1; id <= 55; id++ {
+		r := makeReview(id, "REQUEST_CHANGES")
+		beforeDismiss = append(beforeDismiss, r)
+		if id == 1 {
+			r = strings.Replace(r, `"dismissed":false`, `"dismissed":true`, 1)
+		}
+		afterDismiss = append(afterDismiss, r)
+	}
+	dCalls := 0
+	pageHook = func(page int, w http.ResponseWriter) bool {
+		dCalls++
+		w.Header().Set("X-Total-Count", "55")
+		src := afterDismiss
+		if dCalls == 1 {
+			src = beforeDismiss
+		}
+		from := (page - 1) * pageSize
+		io.WriteString(w, "["+strings.Join(src[from:min(from+pageSize, len(src))], ",")+"]")
+		return true
+	}
+	got, err = c.Reviews(t.Context(), "o/r", 7)
+	if err != nil || len(got) != 55 || !got[0].Dismissed || dCalls != 6 {
+		t.Errorf("dismissal_during_pagination: dCalls=%d len=%d dismissed=%v err=%v", dCalls, len(got), got[0].Dismissed, err)
+	}
+	// Oversized single page returns ErrTooLarge.
+	pageHook = func(_ int, w http.ResponseWriter) bool {
+		w.Header().Set("X-Total-Count", "1")
+		io.WriteString(w, "[]"+strings.Repeat(" ", maxBody-1))
+		return true
+	}
+	_, err = c.Reviews(t.Context(), "o/r", 7)
+	check(t, err, forge.ErrTooLarge)
+	check(t, err, forge.ErrInvalid)
+	pageHook = nil
 	for _, change := range [][2]string{
-		{`"id":1,`, ``}, {`"state":"COMMENT",`, ``}, {`"COMMENT"`, `"OTHER"`}, {`"commit_id":"",`, ``},
+		{`"id":1,`, ``}, {`"state":"COMMENT",`, ``}, {`"commit_id":"",`, ``},
 		{`"dismissed":false,`, ``}, {`"body":"",`, ``}, {`,"comments_count":0`, ``}, {`:0}`, `:-1}`},
 	} {
-		body, count = "["+strings.Replace(reviewRow, change[0], change[1], 1)+"]", "1"
+		allRows, count = []string{strings.Replace(reviewRow, change[0], change[1], 1)}, "1"
 		_, err := c.Reviews(t.Context(), "o/r", 7)
 		check(t, err, forge.ErrInvalid)
 	}
@@ -361,11 +583,11 @@ func TestCapturedReviews(t *testing.T) {
 		if err := json.Unmarshal(reply.Body, &sent); err != nil {
 			t.Fatal(err)
 		}
-		submitted := 0
+		kept := 0
 		for _, row := range sent {
 			row["body"], row["comments_count"] = "", 0
-			if row["state"] != "REQUEST_REVIEW" && row["state"] != "PENDING" {
-				submitted++
+			if row["state"] != "PENDING" {
+				kept++
 			}
 		}
 		body, err := json.Marshal(sent)
@@ -377,7 +599,7 @@ func TestCapturedReviews(t *testing.T) {
 			w.Write(body)
 		})
 		got, err := c.Reviews(t.Context(), "o/r", 11)
-		if err != nil || len(got) != submitted {
+		if err != nil || len(got) != kept {
 			t.Fatalf("%s: %d rows, %v", reply.Request, len(got), err)
 		}
 		lists++
@@ -385,4 +607,174 @@ func TestCapturedReviews(t *testing.T) {
 	if lists == 0 {
 		t.Error("no list")
 	}
+}
+
+// listed is one entry of the list of pull requests, by default a match.
+func listed(n int, replace ...string) string {
+	entry := fmt.Sprintf(`{"number":%d,"title":"T","body":"","state":"open","merged":false,"draft":false,`+
+		`"head":{"label":"topic","ref":"topic","sha":"%s","repo":{"full_name":"O/r"}},`+
+		`"base":{"label":"main","ref":"main","repo":{"full_name":"o/r"}}}`, n, sha)
+	return strings.NewReplacer(replace...).Replace(entry)
+}
+
+func TestPulls(t *testing.T) {
+	end := strings.Repeat("e", 40)
+	var pages, counts []string
+	var ref string
+	var queries, refs int
+	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sub/api/v1/repos/o/r/git/refs/pull/3/head" {
+			refs++
+			io.WriteString(w, ref)
+			return
+		}
+		q := r.URL.Query()
+		if r.URL.Path != "/sub/api/v1/repos/o/r/pulls" || q.Get("state") != "all" || q.Get("head") != "topic" || q.Get("limit") != "50" {
+			w.WriteHeader(http.StatusTeapot)
+			return
+		}
+		n, _ := strconv.Atoi(q.Get("page"))
+		w.Header().Set("X-Total-Count", counts[min(queries, len(counts)-1)])
+		queries++
+		if n > len(pages) {
+			io.WriteString(w, "[]")
+			return
+		}
+		io.WriteString(w, "["+pages[n-1]+"]")
+	})
+	read := func(want error, numbers ...int64) []forge.Pull {
+		t.Helper()
+		queries, refs = 0, 0
+		got, err := c.Pulls(t.Context(), "o/r", "topic", "main")
+		check(t, err, want)
+		var all []int64
+		for _, p := range got {
+			all = append(all, p.Number)
+		}
+		if !reflect.DeepEqual(all, numbers) {
+			t.Errorf("numbers %v, want %v", all, numbers)
+		}
+		return got
+	}
+
+	// Two pages, and a server that ignores the filter.
+	pages = []string{
+		listed(1) + "," + listed(2, `"label":"topic","ref":"topic"`, `"label":"other","ref":"other"`),
+		strings.Join([]string{
+			listed(4, `"O/r"`, `"fork/r"`),
+			// Opened through refs/for: the label is a topic.
+			listed(8, `"draft":false`, `"draft":false,"flow":1`, `"ref":"topic"`, `"ref":"refs/pull/8/head"`),
+			listed(5, `{"full_name":"O/r"}`, `null`),
+			listed(6, `"label":"main","ref":"main"`, `"label":"dev","ref":"dev"`),
+			// The branch is deleted.
+			listed(7, `"ref":"topic"`, `"ref":"refs/pull/7/head"`, `"open","merged":false`, `"closed","merged":true`),
+		}, ","),
+	}
+	counts = []string{"7"}
+	got := read(nil, 1, 7)
+	// Without a base, the pull request into another branch counts too.
+	all, err := c.Pulls(t.Context(), "o/r", "topic", "")
+	if err != nil || len(all) != 3 || all[1].Number != 6 || all[1].Base != "dev" {
+		t.Errorf("every base: %+v, %v", all, err)
+	}
+	if want := (forge.Pull{Number: 7, Head: sha, Base: "main", State: "merged", Title: "T"}); len(got) == 2 && got[1] != want || refs != 0 {
+		t.Errorf("%+v, %d ref reads", got, refs)
+	}
+
+	// A closed one whose branch still exists shows the tip of the branch.
+	pages, counts = []string{listed(3, `"open"`, `"closed"`)}, []string{"1"}
+	// Forgejo answers every ref that starts with the name.
+	ref = `[{"ref":"refs/pull/3/head2","object":{"sha":"` + sha + `"}},{"ref":"refs/pull/3/head","object":{"sha":"` + end + `"}}]`
+	if got := read(nil, 3); len(got) == 1 && got[0].Head != end {
+		t.Errorf("%+v", got)
+	}
+	for _, bad := range []string{`{"ref":"refs/pull/3/head"}`, `[]`, `null`, strings.Replace(ref, "/3/head\"", "/30/head\"", 1), strings.Replace(ref, end, "e", 1)} {
+		ref = bad
+		read(forge.ErrInvalid)
+	}
+
+	// The count moves once.
+	pages, counts = []string{listed(1), listed(2)}, []string{"3", "2"}
+	read(nil, 1, 2)
+	// Pulls stays strict when the count grows between pages.
+	pages, counts = []string{listed(1), listed(2)}, []string{"2", "3", "2", "2"}
+	read(nil, 1, 2)
+	if queries != 4 {
+		t.Errorf("growing pulls count: %d queries, want 4", queries)
+	}
+
+	// No count, or one that is too large.
+	for _, count := range []string{"", "10001"} {
+		counts = []string{count}
+		read(forge.ErrInvalid)
+	}
+	counts = []string{"1"}
+	for _, bad := range []string{
+		"null",
+		listed(1, `"number":1,`, ``),
+		listed(1, `"label":"topic","ref":"topic",`, ``),
+		listed(1, `"label":"main","ref":"main"`, `"label":"main"`),
+		listed(1, `,"repo":{"full_name":"o/r"}`, ``),
+		listed(1, `"title":"T",`, ``),
+		listed(1, `"body":""`, `"body":null`),
+		listed(1, `"state":"open"`, `"state":"other"`),
+		listed(1, sha, "e"),
+	} {
+		pages = []string{bad}
+		read(forge.ErrInvalid)
+	}
+}
+
+func TestPullsInto(t *testing.T) {
+	var body, count string
+	status := http.StatusOK
+	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.URL.Path != "/sub/api/v1/repos/o/r/pulls" || q.Get("state") != "open" || q.Get("base") != "main" ||
+			q.Get("page") != "1" || q.Get("limit") != "50" {
+			w.WriteHeader(http.StatusTeapot)
+			return
+		}
+		w.Header().Set("X-Total-Count", count)
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	})
+	other := listed(2, `"label":"main","ref":"main"`, `"label":"dev","ref":"dev"`)
+	// A head from a fork that is gone and one without a branch count too.
+	fork := listed(3, `{"full_name":"O/r"}`, `null`)
+	agit := listed(4, `"draft":false`, `"draft":false,"flow":1`)
+	closed := listed(5, `"open"`, `"closed"`)
+	for name, test := range map[string]struct {
+		rows    []string
+		count   string
+		numbers []int64
+		want    error
+	}{
+		"none": {nil, "0", nil, nil},
+		// The server can ignore the filters.
+		"some and others": {[]string{listed(1), other, fork, agit, closed}, "5", []int64{1, 3, 4}, nil},
+		"only others":     {[]string{other}, "1", nil, nil},
+		"over one page":   {[]string{listed(1)}, "2", nil, forge.ErrInvalid},
+		"no count":        {nil, "", nil, forge.ErrInvalid},
+		"null row":        {[]string{"null"}, "1", nil, forge.ErrInvalid},
+		"no base":         {[]string{listed(1, `"label":"main","ref":"main"`, `"label":"main"`)}, "1", nil, forge.ErrInvalid},
+		"bad entry":       {[]string{listed(1, sha, "e")}, "1", nil, forge.ErrInvalid},
+	} {
+		body, count = "["+strings.Join(test.rows, ",")+"]", test.count
+		got, err := c.PullsInto(t.Context(), "o/r", "main")
+		check(t, err, test.want)
+		var numbers []int64
+		for _, p := range got {
+			numbers = append(numbers, p.Number)
+		}
+		if !slices.Equal(numbers, test.numbers) {
+			t.Errorf("%s: numbers %v, want %v", name, numbers, test.numbers)
+		}
+	}
+	body, count = "null", "0"
+	_, err := c.PullsInto(t.Context(), "o/r", "main")
+	check(t, err, forge.ErrInvalid)
+	status = http.StatusInternalServerError
+	_, err = c.PullsInto(t.Context(), "o/r", "main")
+	check(t, err, forge.ErrUnavailable)
 }

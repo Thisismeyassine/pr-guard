@@ -3,18 +3,18 @@
 Status: accepted by the maintainer on 2026-12-22 for
 [#40](https://github.com/mikomiel/pr-guard/issues/40). The
 [contract](../contract.md#workspace-operations) defines `claim`, `release` and
-leases. Only the synthetic [test backend](../../internal/sandbox/ownership.go)
-implements all of them. With a
+leases. With a
 [backend program](../contract.md#backend-programs), `claim`, `publish`, `refresh`,
-`resolve` and `retire` are tools and the adapter sends `release`. No live backend
-exists. The test backend also implements the part for #18, as
-[decided on 2026-12-24](#decided-on-2026-12-24). The backend parts for #17, #19 and #20
-do not exist yet.
+`resolve` and `retire` are tools and the adapter sends `release`. The
+[built-in backend](../cli.md#workspaces) implements `claim`, `release`, the leases and the
+parts for #15 (the pull request of `publish`), #16 (`hold` and `release_hold`), #17
+(`wait_event`), #18 (`publish`, as [decided on 2026-12-24](#decided-on-2026-12-24)), #19
+(`refresh` and `resolve`) and #20 (`retire`).
 
 ## Problem
 
-The adapter gives each connection a random label, and the test backend records
-that label as the owner of a workspace. The label ends with the connection.
+The adapter gives each connection a random label. A backend that records only that
+label as the owner of a workspace loses the owner when the connection ends.
 After a disconnect the files and commits still exist, but every request for
 them is refused. No client can then reconcile a publication (#18), continue a
 watch (#17) or retire the workspace (#20).
@@ -54,7 +54,7 @@ nothing in the adapter. The label only narrows what a principal may do.
 | --- | --- |
 | What proves ownership? | The principal that the backend determines for the call. A handle, label or cursor proves nothing. |
 | Who stores it? | The backend, outside the workspace: principal, holder label, lease end and a record of each [write with several steps](#interrupted-writes). It must outlive one backend process (#43). |
-| When does it expire? | The [lease](#lease) does, by default after 30 minutes. The principal's ownership does not. Time alone never deletes a workspace. |
+| When does it expire? | The [lease](#lease) does, after 30 minutes. The principal's ownership does not. Time alone never deletes a workspace. |
 | How is it revoked? | The operator removes the principal's access or clears the holder in the backend. The next call sees the change. A write that has started runs to its end. |
 | What if a principal is renamed or revoked? | A new name is a new principal and owns nothing. After either change, files and records stay until the operator assigns them again. |
 
@@ -66,8 +66,10 @@ How it works:
    the current revisions under one lock per workspace, held for the whole write.
    The lock ends when the backend process and every process it started have ended.
 4. `claim` makes the calling connection the holder. It is refused while another
-   holder's lease is live or a write is running. It changes no Git or forge
-   state and does not continue unfinished work.
+   holder's lease is live or a write is running. It does not push, commit or
+   change the forge. Like `preview`, it can first settle an
+   [unfinished publication](#interrupted-writes): record, index and a fetch into
+   the private clone.
 5. An expired lease does not stop the holder. It only allows another connection
    to claim. After that, the old holder's writes are refused.
 6. When a connection has ended cleanly and its writes have finished, the adapter
@@ -130,8 +132,8 @@ looks for the effect and acts only if it is missing. The pull request step of
 `publish` is not such a write: it stays part of the record of `publish`.
 
 There is no separate operation to inspect or continue a publication. Before each
-claim, preview and write, the backend compares the record with the workspace and the
-remote, and closes the record if they prove the result. The
+claim and preview, and before a write that needs the result, the backend compares the record
+with the workspace and the remote, and closes the record if they prove the result. The
 [contract](../contract.md#an-unfinished-publication) lists the evidence. What is left is
 a commit that exists only in the workspace. The way out is one of these requests:
 
@@ -232,7 +234,18 @@ the workspace is gone.
 
 ## Tests
 
-Use two principals and synthetic Git state.
+Use two principals and synthetic Git state. The tests of the built-in backend are in
+[`internal/backend`](../../internal/backend/ownership_test.go) and
+[`internal/workspace`](../../internal/workspace/create_test.go). For the rows of #15, #16
+and #20, see also:
+
+- #15: `TestPublishLostCreate` and `TestPublishLostDescription` in `internal/backend`.
+- #16: `TestHoldDroppedReplies` and `TestHoldRefused` in `internal/backend`. No test shows
+  that `claim` and `publish` go on after a lost reply to a hold. The contract has no
+  operation to comment or to rerun.
+- #20: `TestRetire` and `TestRetireRecreatable` in `internal/backend`, and
+  `TestRetireRefused`, `TestRetireCommits`, `TestRetireKilled` and `TestRetireAfterKill`
+  in `internal/workspace`. No test calls `retire` as another principal.
 
 | Area | Must show |
 | --- | --- |
@@ -248,7 +261,7 @@ Use two principals and synthetic Git state.
 | Revocation or rename | The next call is refused. Files and records are kept. |
 | #15, #16 | After a lost reply, `claim` reports no unresolved write and `publish` is accepted. The same request again finds the effect and does not add a second one. While a `publish` is unresolved, these writes are refused. |
 | #17 | A reconnect continues from a cursor and never reports an older attempt as current. A cursor of an older head gives `unknown_cursor`. |
-| #18 | After a reply dropped after the commit, the push or the pull request, a repeat or empty `paths` lead to one effect. A repeat after an edit is refused and commits nothing. An absent tip and an unreachable remote differ. A claim or reconnect alone writes nothing. |
+| #18 | After a reply dropped after the commit, the push or the pull request, a repeat or empty `paths` lead to one effect. A repeat after an edit is refused and commits nothing. An absent tip and an unreachable remote differ. A claim or reconnect never pushes, commits or changes the forge. |
 | Way out | A commit that exists only in the workspace can be published or discarded. It can also be refreshed, unless the backend asks for `publish` first. Then `publish` works although the target branch has moved. If the backend cannot prove which commit is the recorded one, or the workspace's commit does not contain it, a readable remote still allows a preview and `retire` with `discard`. A failed commit closes its own record, but not that of an unfinished publication below it. |
 | #20 | A different principal and a connection that is not the holder cannot retire. An ignored file that can be neither kept nor created again prevents it, even if a plain `git status` is clean. A commit that was never pushed prevents it without `discard`. An interrupted cleanup loses no content that was not discarded. |
 
@@ -262,7 +275,7 @@ changes for the same principal only.
    no identity option, so two principals need two backend configurations.
 3. A client of the same principal may claim without the operator once the lease
    has ended. Requiring approval would make every disconnect a manual step.
-4. The default lease is 30 minutes. This is a judgment, not a measured value. A
+4. The lease is 30 minutes. This is a judgment, not a measured value. A
    shorter lease risks two clients editing the same files. A longer one means
    more waiting after a crash, when no `release` is sent.
 

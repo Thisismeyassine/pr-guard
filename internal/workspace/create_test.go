@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -114,7 +115,8 @@ func TestCreate(t *testing.T) {
 	got, err := Create(t.Context(), f.git, f.setup, testLabel, tip)
 	f.do(err)
 	path := filepath.Join(f.setup.WorkspaceDir, got.Handle)
-	if got.Repository != "sample" || got.Base != tip || got.Path != path || !strings.HasPrefix(got.Handle, "work-") {
+	// A random name does not show how many workspaces others have.
+	if got.Repository != "sample" || got.Base != tip || got.Path != path || !regexp.MustCompile(`^work-[a-z2-7]{26}$`).MatchString(got.Handle) {
 		t.Fatalf("got %+v", got)
 	}
 	content, err := os.ReadFile(filepath.Join(path, "note"))
@@ -146,6 +148,12 @@ func TestCreate(t *testing.T) {
 	f.do(err)
 	if second.Base != next || second.Handle == got.Handle || f.output(path, "rev-parse", "HEAD") != tip {
 		t.Errorf("second = %+v", second)
+	}
+	// An edit and its stage stay in one workspace.
+	f.do(os.WriteFile(filepath.Join(path, "note"), []byte("edited\n"), 0o600))
+	f.output(path, "add", "note")
+	if f.output(second.Path, "show", ":note") != "hello" || f.output(second.Path, "status", "--porcelain") != "" {
+		t.Error("the workspaces share files or an index")
 	}
 }
 
@@ -460,6 +468,45 @@ func TestCloneURL(t *testing.T) {
 	for _, base := range []string{"https://forge.example/git", "https://forge.example/git/"} {
 		if got := CloneURL(base, "owner/name"); got != "https://forge.example/git/owner/name.git" {
 			t.Error(got)
+		}
+	}
+}
+
+// A damaged record of a publication refuses writes and is not overwritten.
+func TestDamagedPublication(t *testing.T) {
+	f := newCreate(t)
+	handle, err := f.create(t.Context(), "")
+	f.do(err)
+	entry := f.record(handle)
+	records, err := store.Open(f.state, recordKind)
+	f.do(err)
+	defer records.Close()
+	lock, err := records.Lock(handle)
+	f.do(err)
+	entry.Publication = &Pending{Request: contract.PublishRequest{ExpectedTip: "absent", Snapshot: "s"}}
+	f.do(lock.Write(recordVersion, entry))
+	f.do(lock.Close())
+	if _, err := Claim(f.state, "agent", testLabel, handle); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(f.state, "workspaces", handle+".json")
+	good, err := os.ReadFile(file)
+	f.do(err)
+	for name, change := range map[string][2]string{
+		"no snapshot":           {`"snapshot":"s"`, `"snapshot":""`},
+		"no expected tip":       {`"expected_tip":"absent"`, `"expected_tip":""`},
+		"commit without parent": {`"publication":{`, `"publication":{"commit":"` + entry.Base + `",`},
+		"names, not commits":    {`"publication":{`, `"publication":{"commit":"HEAD","parent":"HEAD",`},
+		"damaged below":         {`"publication":{`, `"publication":{"previous":{"request":{}},`},
+		"unknown field":         {`"publication":{`, `"publication":{"x":1,`},
+		"pull request, no head": {`"publication":{`, `"pull_request":1,"publication":{`},
+		"head, no pull request": {`"publication":{`, `"head":"` + strings.Repeat("a", 40) + `","publication":{`},
+	} {
+		damaged := strings.Replace(string(good), change[0], change[1], 1)
+		f.do(os.WriteFile(file, []byte(damaged), 0o600))
+		_, err := Claim(f.state, "agent", testLabel, handle)
+		if after, _ := os.ReadFile(file); damaged == string(good) || err == nil || string(after) != damaged {
+			t.Errorf("%s: error %v", name, err)
 		}
 	}
 }
