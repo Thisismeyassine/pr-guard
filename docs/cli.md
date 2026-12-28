@@ -833,8 +833,11 @@ backend process, and the cursor is all that the next one needs.
 - The wait is refused with `backend_unavailable` if the last read of the pull request
   failed, or without `until` if the last read of the results or their runs did. With
   `until`, a last read of only the reviews, results or runs that failed gives `timeout`.
-  It is refused at once after a rate limit, or if the forge does not permit a read of
-  the pull request, its reviews, its results or their runs.
+  It is refused at once after a rate limit, an oversized reply (`ErrTooLarge`), or if
+  the forge does not permit a read of the pull request, its reviews, its results or
+  their runs. For a command-backed `forge.token`, an HTTP `401` refreshes the token
+  once per error streak (up to 3 refreshes per wait) before refusing; HTTP `403`, rate
+  limits, and static file tokens are never retried.
 
 ### Review findings
 
@@ -928,12 +931,15 @@ Forgejo can still use the conflict state and the time of the earlier head.
 Forgejo does not say why a pull request cannot be merged. So pr-guard plans the merge of
 the target branch itself, as [`refresh`](#refresh) does, and gives `refresh` only if that
 merge has a conflict. It does this for an open pull request into `target_branch` that is
-not a draft and for which the `principal` has a workspace. **For every other pull
-request, a conflict gives no `next_step`**, and `wait_event` with `until` does not end on
-it.
+not a draft whenever `state_dir` is configured: it fetches the workspace branch when the
+`principal` has a local workspace, or `refs/pull/<number>/head` (initializing the bare
+clone in `state_dir` if absent) when no local workspace exists on this host. **Without
+`state_dir` (or for another pull request), a conflict gives no `next_step`**, and
+`wait_event` with `until` does not end on it.
 
-- The plan needs Git and the clone in `state_dir`. It takes no lock and changes no
-  workspace. It adds only Git objects to the clone.
+- The plan needs Git and `state_dir`. When the clone already exists, it takes no lock
+  and changes no workspace, adding only Git objects to the clone. When the clone does
+  not exist yet, it initializes the bare clone in `state_dir` first.
 - It takes 30 seconds at most, less in a short wait. If it fails, the `next_step` stays
   absent. The reason is not in the reply.
 - `wait_event` reads the target branch each time. It fetches and plans again only for
@@ -948,6 +954,9 @@ commit statuses. For GitHub, also read [its rules](#results-on-github).
 - Only the required checks decide `status`. Each one matches by its exact name, and
   its newest entry counts (for GitHub, see below). A required name without an entry is `pending`. Without any
   required check, `status` is never `success`: it stays `pending`, so do not wait for it.
+- Because `skipped` does not count as `success`, mutually exclusive or conditional CI
+  profiles should report one required summary check rather than listing each branch of
+  the matrix directly.
 - A required name must belong to one workflow job only. Workflows that share the name
   write one result, and the last one to report can hide a failure.
 - A failure with the description exactly "Has been cancelled" counts as `canceled`.
@@ -981,7 +990,9 @@ tries of one job. A check has both only if all of this holds, and neither otherw
 - Forgejo Actions wrote the result, and the result names the run and the job.
 - The run is of this pull request and this head.
 - The job has the name of the check, and its current attempt has the same
-  `conclusion`.
+  `conclusion`. On Forgejo, attempt 1 of a canceled Actions job also matches a
+  `failure` commit status even if its description text differs from "Has been
+  cancelled" (keeping `conclusion` as `failure`). Attempt 2 or later stays strict.
 
 So a result from another program or from a `push` run has no `run`. A run that a
 closing started under `pull_request_target` has none either. Forgejo writes no new
